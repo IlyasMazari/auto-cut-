@@ -972,7 +972,10 @@ function getSequenceInfo() {
     return mazJson(true, "sequence inspected", { sequenceName: String(seq.name || ""), sequenceID: String(seq.sequenceID || ""), fps: mazFps(seq), inPointSeconds: inSec, outPointSeconds: outSec, videoTracks: videoTracks, audioTracks: audioTracks, audioClips: audioClips });
   } catch (e) { return mazJson(false, "getSequenceInfo failed: " + String(e)); }
 }
-/** Purge deferred trash sequences from a prior instant Revert (deleteSequence only on next Auto-Cut). */
+/**
+ * Purge deferred __AutoCut_Trash_* sequences (from instant Revert), then remove
+ * empty _AutoCut_Backups bin. Used by Done and by the next createRevertSnapshot.
+ */
 function mazPurgeTrashSequences() {
   var removed = 0, i, list = [];
   try {
@@ -990,6 +993,7 @@ function mazPurgeTrashSequences() {
       if (mazDeleteSeq(list[i])) removed++;
     } catch (e3) {}
   }
+  try { mazRemoveEmptyBackupBin(); } catch (eBin) {}
   return removed;
 }
 function createRevertSnapshot() {
@@ -1094,9 +1098,9 @@ function mazFindChildBinByName(parent, name) {
 }
 /**
  * Instant sequence-switch revert (<500ms goal):
- * activate backup → rename to originalName → rename cut to __AutoCut_Trash_* (no deleteSequence).
- * Trash is purged later inside createRevertSnapshot on the next Auto-Cut run.
- * No clip walks, no QE tab loops, no deep bin scans.
+ * activate backup → rename to originalName → rename cut to __AutoCut_Trash_* →
+ * move trash projectItem into _AutoCut_Backups (no deleteSequence).
+ * Trash is purged later by Done (discardRevertSnapshot) or next createRevertSnapshot.
  */
 function revertAutoCut(paramsJson) {
   try {
@@ -1139,8 +1143,9 @@ function revertAutoCut(paramsJson) {
       try { mazRenameSeq(backupSeq, restoreName); } catch (eRn2) {}
     }
 
-    // 3) Defer cut-sequence GC: rename to trash (never block on deleteSequence here)
+    // 3) Defer cut-sequence GC: rename to trash + hide in backup bin (never block on deleteSequence)
     var trashedCut = false;
+    var movedTrash = false;
     var trashName = "";
     if (cutSeq && String(cutSeq.sequenceID) !== String(backupSeq.sequenceID)) {
       trashName = MAZ_TRASH + String(new Date().getTime());
@@ -1156,6 +1161,29 @@ function revertAutoCut(paramsJson) {
           trashName = "";
         }
       }
+      if (trashedCut) {
+        try {
+          var trashItem = null;
+          try { trashItem = cutSeq.projectItem; } catch (ePi) { trashItem = null; }
+          if (!trashItem) {
+            var trashId = String(cutSeq.sequenceID || "");
+            mazWalk(app.project.rootItem, function (item) {
+              if (!mazIsSeqItem(item)) return false;
+              try {
+                var linked = mazSeqFromItem(item);
+                if (linked && String(linked.sequenceID) === trashId) {
+                  trashItem = item;
+                  return true;
+                }
+              } catch (eFind) {}
+              return false;
+            });
+          }
+          if (trashItem) movedTrash = !!mazMoveBackup(trashItem);
+        } catch (eMove) {
+          movedTrash = false;
+        }
+      }
     }
 
     return mazJson(true, "Timeline restored to pre-Auto-Cut state.", {
@@ -1166,6 +1194,7 @@ function revertAutoCut(paramsJson) {
       restoredSequenceName: String(backupSeq.name || restoreName),
       deletedCutSequence: false,
       trashedCutSequence: trashedCut,
+      trashMovedToBin: movedTrash,
       trashSequenceName: trashName,
       deletedBackupSequence: false,
       activated: true
@@ -1384,23 +1413,27 @@ function discardRevertSnapshot(paramsJson) {
     try { params = mazParseBackupArgs(paramsJson); } catch (pErr) { params = {}; }
     var backupId = params.backupId ? String(params.backupId) : (params.backupSequenceId ? String(params.backupSequenceId) : "");
     var backupName = params.backupName ? String(params.backupName) : "";
+    // Purge deferred Revert trash before/with Done backup cleanup
+    var trashRemoved = 0;
+    try { trashRemoved = mazPurgeTrashSequences(); } catch (tErr) { trashRemoved = 0; }
     var result = mazSweepBackupSequences(backupId, backupName);
     var payload = {
-      ok: result.removed > 0,
+      ok: result.removed > 0 || trashRemoved > 0,
       removed: result.removed,
+      trashRemoved: trashRemoved,
       removedBin: !!result.removedBin,
       errors: result.errors || [],
       trace: result.trace || [],
       backupId: backupId,
       backupName: backupName
     };
-    if (result.removed <= 0) {
+    if (result.removed <= 0 && trashRemoved <= 0) {
       return mazJson(false, "Done failed: no backup sequences removed (removed=0).", payload);
     }
     return mazJson(true, "Backup snapshots discarded.", payload);
   } catch (e) {
     return mazJson(false, "discardRevertSnapshot failed: " + String(e), {
-      ok: false, removed: 0, error: String(e), errors: [String(e)], trace: ["fatal:" + String(e)]
+      ok: false, removed: 0, trashRemoved: 0, error: String(e), errors: [String(e)], trace: ["fatal:" + String(e)]
     });
   }
 }
