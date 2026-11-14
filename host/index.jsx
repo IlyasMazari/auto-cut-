@@ -976,13 +976,109 @@ function mazIsAutoCutDebrisName(name) {
   var sn = String(name || "");
   return sn.indexOf(MAZ_BP) === 0 || sn.indexOf(MAZ_TRASH) === 0;
 }
+function mazIsAutoCutBackupName(name) {
+  return String(name || "").indexOf(MAZ_BP) === 0;
+}
+function mazIsBackupBinName(name) {
+  var n = String(name || "");
+  return n === MAZ_BIN || n === "_AutoCut_Backups" || n === "__AutoCut_Backups" || n === "AutoCut Backups";
+}
+/**
+ * Snapshot root backup bins + child id/name maps so we can force-deleteBin when
+ * Premiere leaves children.numItems stale after deleteSequence in the same tick.
+ */
+function mazSnapshotBackupBins() {
+  var snaps = [], i, ci;
+  try {
+    if (!app.project || !app.project.rootItem || !app.project.rootItem.children) return snaps;
+    for (i = 0; i < app.project.rootItem.children.numItems; i++) {
+      try {
+        var bin = app.project.rootItem.children[i];
+        if (!bin) continue;
+        var isBin = false;
+        try {
+          if (typeof ProjectItemType !== "undefined" && bin.type === ProjectItemType.BIN) isBin = true;
+          else if (bin.type === 2) isBin = true;
+        } catch (tErr) {}
+        if (!isBin || !mazIsBackupBinName(bin.name)) continue;
+        var childIds = {}, childNames = {};
+        if (bin.children) {
+          for (ci = 0; ci < bin.children.numItems; ci++) {
+            try {
+              var ch = bin.children[ci];
+              if (!ch) continue;
+              var cn = String(ch.name || "");
+              if (cn) childNames[cn] = true;
+              try {
+                if (mazIsSeqItem(ch)) {
+                  var linked = mazSeqFromItem(ch);
+                  if (linked) {
+                    var lid = String(linked.sequenceID || "");
+                    if (lid) childIds[lid] = true;
+                  }
+                }
+              } catch (lErr) {}
+            } catch (cErr) {}
+          }
+        }
+        snaps.push({ bin: bin, childIds: childIds, childNames: childNames, deletedInBin: 0 });
+      } catch (bErr) {}
+    }
+  } catch (e) {}
+  return snaps;
+}
+function mazMarkDeletedInBackupBin(snaps, seq) {
+  if (!snaps || !snaps.length || !seq) return;
+  var sid = "", sn = "";
+  try { sid = String(seq.sequenceID || ""); } catch (e0) { sid = ""; }
+  try { sn = String(seq.name || ""); } catch (e1) { sn = ""; }
+  var i;
+  for (i = 0; i < snaps.length; i++) {
+    try {
+      var snap = snaps[i];
+      if (!snap) continue;
+      if ((sid && snap.childIds && snap.childIds[sid]) || (sn && snap.childNames && snap.childNames[sn])) {
+        snap.deletedInBin = (snap.deletedInBin || 0) + 1;
+      }
+    } catch (e2) {}
+  }
+}
+/**
+ * Force-remove backup bins when (stale numItems - deletedInBin) <= 0.
+ * Premiere often leaves children.numItems unchanged until a later tick.
+ */
+function mazForceRemoveEmptyBackupBins(snaps) {
+  var removedAny = false, i;
+  if (!snaps || !snaps.length) return false;
+  for (i = 0; i < snaps.length; i++) {
+    try {
+      var snap = snaps[i];
+      var bin = snap && snap.bin;
+      if (!bin || typeof bin.deleteBin !== "function") continue;
+      var numItems = 0;
+      try {
+        if (bin.children && bin.children.numItems !== undefined) {
+          numItems = Number(bin.children.numItems) || 0;
+        }
+      } catch (nErr) { numItems = 0; }
+      if ((numItems - (snap.deletedInBin || 0)) <= 0) {
+        try {
+          bin.deleteBin();
+          removedAny = true;
+        } catch (dErr) {}
+      }
+    } catch (e) {}
+  }
+  return removedAny;
+}
 /**
  * Delete all __AutoCut_Backup_* and __AutoCut_Trash_* sequences via deleteSequence,
  * then remove empty _AutoCut_Backups / __AutoCut_Backups bins. Never deletes the
- * currently active sequence. Used by sweepOrphanBackups, Done, and createRevertSnapshot.
+ * currently active sequence. Used by sweepOrphanBackups and createRevertSnapshot
+ * (full trash purge). Done uses mazPurgeAutoCutBackupsOnly instead.
  */
 function mazPurgeAutoCutDebris() {
-  var removed = 0, removedBin = false, i, list = [], activeId = "";
+  var removed = 0, removedBin = false, i, list = [], activeId = "", snaps = [];
   try {
     if (app.project && app.project.activeSequence) {
       activeId = String(app.project.activeSequence.sequenceID || "");
@@ -1003,17 +1099,85 @@ function mazPurgeAutoCutDebris() {
       } catch (e) {}
     }
   } catch (e2) {}
+  try { snaps = mazSnapshotBackupBins(); } catch (eSnap) { snaps = []; }
   for (i = 0; i < list.length; i++) {
     try {
       app.project.deleteSequence(list[i]);
       removed++;
+      mazMarkDeletedInBackupBin(snaps, list[i]);
     } catch (e3) {
       try {
-        if (mazDeleteSeq(list[i])) removed++;
+        if (mazDeleteSeq(list[i])) {
+          removed++;
+          mazMarkDeletedInBackupBin(snaps, list[i]);
+        }
       } catch (e4) {}
     }
   }
-  try { removedBin = !!mazRemoveEmptyBackupBin(); } catch (eBin) { removedBin = false; }
+  try { removedBin = !!mazForceRemoveEmptyBackupBins(snaps); } catch (eForce) { removedBin = false; }
+  if (!removedBin) {
+    try { removedBin = !!mazRemoveEmptyBackupBin(); } catch (eBin) { removedBin = false; }
+  } else {
+    try { mazRemoveEmptyBackupBin(); } catch (eBin2) {}
+  }
+  return { removed: removed, removedBin: removedBin };
+}
+/**
+ * Done-path purge: delete only lightweight __AutoCut_Backup_* sequences and remove
+ * the empty _AutoCut_Backups bin when no __AutoCut_Trash_* remains. Never deletes
+ * multi-thousand-cut __AutoCut_Trash_* (deferred to createRevertSnapshot / boot sweep).
+ */
+function mazPurgeAutoCutBackupsOnly() {
+  var removed = 0, removedBin = false, i, list = [], activeId = "", snaps = [];
+  try {
+    if (app.project && app.project.activeSequence) {
+      activeId = String(app.project.activeSequence.sequenceID || "");
+    }
+  } catch (eAct) { activeId = ""; }
+  try {
+    if (!app.project || !app.project.sequences) {
+      return { removed: 0, removedBin: false };
+    }
+    for (i = 0; i < app.project.sequences.numSequences; i++) {
+      try {
+        var s = app.project.sequences[i];
+        if (!s) continue;
+        var sid = String(s.sequenceID || "");
+        if (activeId && sid && sid === activeId) continue;
+        if (!mazIsAutoCutBackupName(s.name)) continue;
+        list.push(s);
+      } catch (e) {}
+    }
+  } catch (e2) {}
+  try { snaps = mazSnapshotBackupBins(); } catch (eSnap) { snaps = []; }
+  for (i = 0; i < list.length; i++) {
+    try {
+      try { mazCloseSeqTimelineTab(list[i]); } catch (cErr) {}
+      app.project.deleteSequence(list[i]);
+      removed++;
+      mazMarkDeletedInBackupBin(snaps, list[i]);
+    } catch (e3) {
+      try {
+        if (mazDeleteSeq(list[i])) {
+          removed++;
+          mazMarkDeletedInBackupBin(snaps, list[i]);
+        }
+      } catch (e4) {}
+    }
+  }
+  // Restore active sequence focus after backup tab closes / deletes
+  try {
+    if (activeId && typeof app.project.openSequence === "function") {
+      app.project.openSequence(String(activeId));
+    }
+  } catch (reAct) {}
+  // Force-delete bin only when accounting says empty (trash still present → keep bin)
+  try { removedBin = !!mazForceRemoveEmptyBackupBins(snaps); } catch (eForce) { removedBin = false; }
+  if (!removedBin) {
+    try { removedBin = !!mazRemoveEmptyBackupBin(); } catch (eBin) { removedBin = false; }
+  } else {
+    try { mazRemoveEmptyBackupBin(); } catch (eBin2) {}
+  }
   return { removed: removed, removedBin: removedBin };
 }
 /** @deprecated Use mazPurgeAutoCutDebris — kept as thin alias for older call sites. */
@@ -1125,7 +1289,8 @@ function mazFindChildBinByName(parent, name) {
  * Instant sequence-switch revert (<500ms goal):
  * activate backup → rename to originalName → rename cut to __AutoCut_Trash_* →
  * move trash projectItem into _AutoCut_Backups (no deleteSequence).
- * Trash is purged later by Done (discardRevertSnapshot) or next createRevertSnapshot.
+ * Trash is purged later by next createRevertSnapshot or sweepOrphanBackups on boot
+ * (Done only deletes lightweight __AutoCut_Backup_* so it stays instant).
  */
 function revertAutoCut(paramsJson) {
   try {
@@ -1441,6 +1606,8 @@ function mazSweepBackupSequences(preferId, preferName) {
 }
 /**
  * Done cleanup — always returns valid JSON (never throws through evalScript).
+ * Deletes only lightweight __AutoCut_Backup_*; defers heavy __AutoCut_Trash_* to
+ * createRevertSnapshot / sweepOrphanBackups so Done never blocks.
  */
 function discardRevertSnapshot(paramsJson) {
   try {
@@ -1448,18 +1615,17 @@ function discardRevertSnapshot(paramsJson) {
     try { params = mazParseBackupArgs(paramsJson); } catch (pErr) { params = {}; }
     var backupId = params.backupId ? String(params.backupId) : (params.backupSequenceId ? String(params.backupSequenceId) : "");
     var backupName = params.backupName ? String(params.backupName) : "";
-    // Purge backup + trash sequences and empty backup bin
+    // Done: backup sequences + empty bin only — never deleteSequence on __AutoCut_Trash_*
     var debris = { removed: 0, removedBin: false };
-    try { debris = mazPurgeAutoCutDebris(); } catch (tErr) { debris = { removed: 0, removedBin: false }; }
-    var result = mazSweepBackupSequences(backupId, backupName);
-    var totalRemoved = (debris.removed || 0) + (result.removed || 0);
+    try { debris = mazPurgeAutoCutBackupsOnly(); } catch (tErr) { debris = { removed: 0, removedBin: false }; }
+    var totalRemoved = debris.removed || 0;
     var payload = {
-      ok: totalRemoved > 0 || !!(debris.removedBin || result.removedBin),
+      ok: totalRemoved > 0 || !!debris.removedBin,
       removed: totalRemoved,
-      trashRemoved: debris.removed || 0,
-      removedBin: !!(debris.removedBin || result.removedBin),
-      errors: result.errors || [],
-      trace: result.trace || [],
+      trashRemoved: 0,
+      removedBin: !!debris.removedBin,
+      errors: [],
+      trace: ["done:backupsOnly", "removed=" + totalRemoved, "removedBin=" + (debris.removedBin ? "1" : "0")],
       backupId: backupId,
       backupName: backupName
     };
