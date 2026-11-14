@@ -984,13 +984,15 @@ function mazIsBackupBinName(name) {
   return n === MAZ_BIN || n === "_AutoCut_Backups" || n === "__AutoCut_Backups" || n === "AutoCut Backups";
 }
 /**
- * Snapshot root backup bins + child id/name maps so we can force-deleteBin when
- * Premiere leaves children.numItems stale after deleteSequence in the same tick.
+ * Locate _AutoCut_Backups / __AutoCut_Backups bins under rootItem.children and
+ * pre-count children BEFORE deleteSequence (Premiere numItems goes stale after).
+ * nameMatcher(name) → true when the child matches the purge target prefix(es).
+ * Returns [{ bin, totalInBin, matchedInBin }].
  */
-function mazSnapshotBackupBins() {
-  var snaps = [], i, ci;
+function mazPlanBackupBinPurge(nameMatcher) {
+  var plans = [], i, ci;
   try {
-    if (!app.project || !app.project.rootItem || !app.project.rootItem.children) return snaps;
+    if (!app.project || !app.project.rootItem || !app.project.rootItem.children) return plans;
     for (i = 0; i < app.project.rootItem.children.numItems; i++) {
       try {
         var bin = app.project.rootItem.children[i];
@@ -1001,67 +1003,44 @@ function mazSnapshotBackupBins() {
           else if (bin.type === 2) isBin = true;
         } catch (tErr) {}
         if (!isBin || !mazIsBackupBinName(bin.name)) continue;
-        var childIds = {}, childNames = {};
-        if (bin.children) {
-          for (ci = 0; ci < bin.children.numItems; ci++) {
-            try {
-              var ch = bin.children[ci];
-              if (!ch) continue;
-              var cn = String(ch.name || "");
-              if (cn) childNames[cn] = true;
+        var totalInBin = 0, matchedInBin = 0;
+        try {
+          if (bin.children && bin.children.numItems !== undefined) {
+            totalInBin = Number(bin.children.numItems) || 0;
+            for (ci = 0; ci < bin.children.numItems; ci++) {
               try {
-                if (mazIsSeqItem(ch)) {
-                  var linked = mazSeqFromItem(ch);
-                  if (linked) {
-                    var lid = String(linked.sequenceID || "");
-                    if (lid) childIds[lid] = true;
-                  }
-                }
-              } catch (lErr) {}
-            } catch (cErr) {}
+                var ch = bin.children[ci];
+                if (!ch) continue;
+                var cn = String(ch.name || "");
+                if (nameMatcher && nameMatcher(cn)) matchedInBin++;
+              } catch (cErr) {}
+            }
           }
+        } catch (countErr) {
+          totalInBin = 0;
+          matchedInBin = 0;
         }
-        snaps.push({ bin: bin, childIds: childIds, childNames: childNames, deletedInBin: 0 });
+        plans.push({ bin: bin, totalInBin: totalInBin, matchedInBin: matchedInBin });
       } catch (bErr) {}
     }
   } catch (e) {}
-  return snaps;
-}
-function mazMarkDeletedInBackupBin(snaps, seq) {
-  if (!snaps || !snaps.length || !seq) return;
-  var sid = "", sn = "";
-  try { sid = String(seq.sequenceID || ""); } catch (e0) { sid = ""; }
-  try { sn = String(seq.name || ""); } catch (e1) { sn = ""; }
-  var i;
-  for (i = 0; i < snaps.length; i++) {
-    try {
-      var snap = snaps[i];
-      if (!snap) continue;
-      if ((sid && snap.childIds && snap.childIds[sid]) || (sn && snap.childNames && snap.childNames[sn])) {
-        snap.deletedInBin = (snap.deletedInBin || 0) + 1;
-      }
-    } catch (e2) {}
-  }
+  return plans;
 }
 /**
- * Force-remove backup bins when (stale numItems - deletedInBin) <= 0.
- * Premiere often leaves children.numItems unchanged until a later tick.
+ * After deleteSequence: if every pre-counted bin child matched the purge target,
+ * deleteBin (do not trust stale children.numItems).
  */
-function mazForceRemoveEmptyBackupBins(snaps) {
+function mazDeleteBackupBinsIfFullyMatched(plans) {
   var removedAny = false, i;
-  if (!snaps || !snaps.length) return false;
-  for (i = 0; i < snaps.length; i++) {
+  if (!plans || !plans.length) return false;
+  for (i = 0; i < plans.length; i++) {
     try {
-      var snap = snaps[i];
-      var bin = snap && snap.bin;
+      var plan = plans[i];
+      var bin = plan && plan.bin;
       if (!bin || typeof bin.deleteBin !== "function") continue;
-      var numItems = 0;
-      try {
-        if (bin.children && bin.children.numItems !== undefined) {
-          numItems = Number(bin.children.numItems) || 0;
-        }
-      } catch (nErr) { numItems = 0; }
-      if ((numItems - (snap.deletedInBin || 0)) <= 0) {
+      var totalInBin = Number(plan.totalInBin) || 0;
+      var matchedInBin = Number(plan.matchedInBin) || 0;
+      if (totalInBin > 0 && totalInBin === matchedInBin) {
         try {
           bin.deleteBin();
           removedAny = true;
@@ -1078,7 +1057,7 @@ function mazForceRemoveEmptyBackupBins(snaps) {
  * (full trash purge). Done uses mazPurgeAutoCutBackupsOnly instead.
  */
 function mazPurgeAutoCutDebris() {
-  var removed = 0, removedBin = false, i, list = [], activeId = "", snaps = [];
+  var removed = 0, removedBin = false, i, list = [], activeId = "", plans = [];
   try {
     if (app.project && app.project.activeSequence) {
       activeId = String(app.project.activeSequence.sequenceID || "");
@@ -1099,22 +1078,19 @@ function mazPurgeAutoCutDebris() {
       } catch (e) {}
     }
   } catch (e2) {}
-  try { snaps = mazSnapshotBackupBins(); } catch (eSnap) { snaps = []; }
+  // Pre-count bin children (backup + trash) BEFORE deleteSequence — numItems goes stale after
+  try { plans = mazPlanBackupBinPurge(mazIsAutoCutDebrisName); } catch (ePlan) { plans = []; }
   for (i = 0; i < list.length; i++) {
     try {
       app.project.deleteSequence(list[i]);
       removed++;
-      mazMarkDeletedInBackupBin(snaps, list[i]);
     } catch (e3) {
       try {
-        if (mazDeleteSeq(list[i])) {
-          removed++;
-          mazMarkDeletedInBackupBin(snaps, list[i]);
-        }
+        if (mazDeleteSeq(list[i])) removed++;
       } catch (e4) {}
     }
   }
-  try { removedBin = !!mazForceRemoveEmptyBackupBins(snaps); } catch (eForce) { removedBin = false; }
+  try { removedBin = !!mazDeleteBackupBinsIfFullyMatched(plans); } catch (eForce) { removedBin = false; }
   if (!removedBin) {
     try { removedBin = !!mazRemoveEmptyBackupBin(); } catch (eBin) { removedBin = false; }
   } else {
@@ -1124,11 +1100,11 @@ function mazPurgeAutoCutDebris() {
 }
 /**
  * Done-path purge: delete only lightweight __AutoCut_Backup_* sequences and remove
- * the empty _AutoCut_Backups bin when no __AutoCut_Trash_* remains. Never deletes
- * multi-thousand-cut __AutoCut_Trash_* (deferred to createRevertSnapshot / boot sweep).
+ * the empty _AutoCut_Backups bin when every bin child was a backup (no trash left).
+ * Never deletes multi-thousand-cut __AutoCut_Trash_* (deferred to createRevertSnapshot / boot).
  */
 function mazPurgeAutoCutBackupsOnly() {
-  var removed = 0, removedBin = false, i, list = [], activeId = "", snaps = [];
+  var removed = 0, removedBin = false, i, list = [], activeId = "", plans = [];
   try {
     if (app.project && app.project.activeSequence) {
       activeId = String(app.project.activeSequence.sequenceID || "");
@@ -1149,19 +1125,16 @@ function mazPurgeAutoCutBackupsOnly() {
       } catch (e) {}
     }
   } catch (e2) {}
-  try { snaps = mazSnapshotBackupBins(); } catch (eSnap) { snaps = []; }
+  // Pre-count: only __AutoCut_Backup_* counts as matched — trash keeps the bin alive
+  try { plans = mazPlanBackupBinPurge(mazIsAutoCutBackupName); } catch (ePlan) { plans = []; }
   for (i = 0; i < list.length; i++) {
     try {
       try { mazCloseSeqTimelineTab(list[i]); } catch (cErr) {}
       app.project.deleteSequence(list[i]);
       removed++;
-      mazMarkDeletedInBackupBin(snaps, list[i]);
     } catch (e3) {
       try {
-        if (mazDeleteSeq(list[i])) {
-          removed++;
-          mazMarkDeletedInBackupBin(snaps, list[i]);
-        }
+        if (mazDeleteSeq(list[i])) removed++;
       } catch (e4) {}
     }
   }
@@ -1171,8 +1144,8 @@ function mazPurgeAutoCutBackupsOnly() {
       app.project.openSequence(String(activeId));
     }
   } catch (reAct) {}
-  // Force-delete bin only when accounting says empty (trash still present → keep bin)
-  try { removedBin = !!mazForceRemoveEmptyBackupBins(snaps); } catch (eForce) { removedBin = false; }
+  // totalInBin === matchedInBin → every child was a backup we just deleted → deleteBin
+  try { removedBin = !!mazDeleteBackupBinsIfFullyMatched(plans); } catch (eForce) { removedBin = false; }
   if (!removedBin) {
     try { removedBin = !!mazRemoveEmptyBackupBin(); } catch (eBin) { removedBin = false; }
   } else {
@@ -1353,6 +1326,9 @@ function revertAutoCut(paramsJson) {
       }
       if (trashedCut) {
         try {
+          // Hide renamed trash under _AutoCut_Backups so it never clutters root Project panel
+          var backupBin = null;
+          try { backupBin = mazBackupBin(); } catch (eBin) { backupBin = null; }
           var trashItem = null;
           try { trashItem = cutSeq.projectItem; } catch (ePi) { trashItem = null; }
           if (!trashItem) {
@@ -1369,7 +1345,16 @@ function revertAutoCut(paramsJson) {
               return false;
             });
           }
-          if (trashItem) movedTrash = !!mazMoveBackup(trashItem);
+          if (trashItem && backupBin && typeof trashItem.moveBin === "function") {
+            try {
+              trashItem.moveBin(backupBin);
+              movedTrash = true;
+            } catch (eMoveBin) {
+              movedTrash = !!mazMoveBackup(trashItem);
+            }
+          } else if (trashItem) {
+            movedTrash = !!mazMoveBackup(trashItem);
+          }
         } catch (eMove) {
           movedTrash = false;
         }
