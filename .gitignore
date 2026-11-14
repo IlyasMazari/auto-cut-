@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-rebuild/
+
+# Logs / temp
+*.log
+*.tmp
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Bundled FFmpeg binary (heavy; keep local/bin out of VCS)
+bin/*.exe
+bin/ffmpeg

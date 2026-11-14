@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mazari AutoCut</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="panel-header">
+    <h1>Mazari AutoCut</h1>
+    <p class="subtitle">Multi-Speaker Silence Cutter</p>
+  </header>
+
+  <main class="panel-main">
+    <div id="hostStatus" class="status status-pending">Host: connecting…</div>
+
+    <div id="progressPanel" class="progress-panel is-idle" aria-hidden="true">
+      <div class="progress-meta">
+        <span id="progressLabel" class="progress-label">Idle</span>
+        <span id="progressPct" class="progress-pct">0%</span>
+      </div>
+      <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <button id="btnRefresh" type="button">Refresh Sequence</button>
+      <button id="btnAnalyze" type="button">Analyze</button>
+      <button id="btnCut" type="button" disabled>Run Auto-Cut</button>
+      <button id="btnRevert" type="button" class="btn-revert" disabled title="Restore timeline to the state before the last Auto-Cut">Revert (Undo)</button>
+      <button id="btnDone" type="button" class="btn-done" disabled title="Finalize Auto-Cut and remove the backup sequence">Done</button>
+    </div>
+
+    <div class="params">
+      <label>Min Silence (ms)
+        <input id="minSilenceMs" type="number" min="50" step="10" value="350" />
+      </label>
+      <label>Min Talk (ms)
+        <input id="minTalkMs" type="number" min="0" step="10" value="200" />
+      </label>
+      <label>Margin Before (ms)
+        <input id="marginBeforeMs" type="number" min="0" step="10" value="80" />
+      </label>
+      <label>Margin After (ms)
+        <input id="marginAfterMs" type="number" min="0" step="10" value="80" />
+      </label>
+    </div>
+
+    <div id="seqMeta" class="seq-meta muted">No sequence loaded.</div>
+    <div id="trackList" class="track-list"></div>
+    <pre id="log" class="log" aria-live="polite"></pre>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

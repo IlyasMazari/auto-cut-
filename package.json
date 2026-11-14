@@ -1,0 +1,50 @@
+{
+  "name": "mazari-autocut-standalone",
+  "version": "1.0.0",
+  "description": "Mazari AutoCut standalone desktop app — exact v1.0-cep-stable UI with in-place Premiere cutting via CEP RPC bridge",
+  "main": "main.js",
+  "author": "Mazari AutoCut",
+  "license": "UNLICENSED",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder --win --dir",
+    "check": "node --check main.js && node --check preload.js && node --check lib/rpcClient.js && node --check renderer/app.js"
+  },
+  "build": {
+    "appId": "com.mazari.autocut.standalone",
+    "productName": "Mazari AutoCut",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "lib/**/*",
+      "renderer/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "bin/ffmpeg.exe",
+        "to": "bin/ffmpeg.exe"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    }
+  },
+  "devDependencies": {
+    "electron": "^33.4.11",
+    "electron-builder": "^25.1.8"
+  },
+  "allowScripts": {
+    "electron@33.4.11": true
+  }
+}
