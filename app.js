@@ -974,12 +974,103 @@
     }
     return parseSilence(out);
   }
+  function mapExportSilenceToTimeline(sourceRanges, exportStartSec) {
+    var mapped = [], off = Number(exportStartSec) || 0, i;
+    for (i = 0; i < (sourceRanges || []).length; i++) {
+      var s = off + Number(sourceRanges[i].start), e = off + Number(sourceRanges[i].end);
+      if (!isNaN(s) && !isNaN(e) && e > s) mapped.push({ start: s, end: e });
+    }
+    return mapped;
+  }
+  function makeSoloWavPath(trackIndex) {
+    var nr = nodeRequire();
+    if (!nr) return "";
+    try {
+      var path = nr("path"), os = nr("os");
+      return path.join(os.tmpdir(), "mazari_solo_A" + (Number(trackIndex) + 1) + "_" + Date.now() + ".wav");
+    } catch (e) { return ""; }
+  }
+  function cleanupTempFiles(paths) {
+    var nr = nodeRequire();
+    if (!nr || !paths || !paths.length) return;
+    var fs;
+    try { fs = nr("fs"); } catch (e) { return; }
+    var i;
+    for (i = 0; i < paths.length; i++) {
+      try { if (paths[i] && fs.existsSync(paths[i])) fs.unlinkSync(paths[i]); } catch (e2) {}
+    }
+  }
+  function wavFileUsable(wavPath) {
+    var nr = nodeRequire();
+    if (!nr || !wavPath) return false;
+    try {
+      var fs = nr("fs"), st = fs.statSync(wavPath);
+      return !!(st && st.isFile() && st.size >= 44);
+    } catch (e) { return false; }
+  }
+  /**
+   * Primary timeline-truth path: solo-mute + exportAsMediaDirect mono 16k WAV.
+   * Returns { ok, path, inSec, message }. Never throws.
+   */
+  async function tryRenderSoloTrackWav(trackIndex, inSec, outSec) {
+    var wavPath = makeSoloWavPath(trackIndex);
+    if (!wavPath) return { ok: false, path: "", inSec: 0, message: "tmpdir unavailable" };
+    var inArg = (inSec === null || inSec === undefined || isNaN(Number(inSec))) ? "null" : String(Number(inSec));
+    var outArg = (outSec === null || outSec === undefined || isNaN(Number(outSec))) ? "null" : String(Number(outSec));
+    var expr = 'renderSoloTrackWav(' + Number(trackIndex) + ',"' + esc(wavPath.replace(/\\/g, "/")) + '",' + inArg + "," + outArg + ")";
+    try {
+      var raw = parseHost(await evalHost(expr, 600000));
+      if (raw.timeout) return { ok: false, path: wavPath, inSec: Number(inSec) || 0, message: raw.message || "render timeout" };
+      if (!raw.ok) return { ok: false, path: wavPath, inSec: Number(inSec) || 0, message: raw.message || "render failed" };
+      if (!wavFileUsable(wavPath)) {
+        return { ok: false, path: wavPath, inSec: Number(inSec) || 0, message: "exported WAV missing or empty" };
+      }
+      var scopedIn = raw.data && raw.data.inSec != null ? Number(raw.data.inSec) : (Number(inSec) || 0);
+      if (isNaN(scopedIn)) scopedIn = 0;
+      return { ok: true, path: wavPath, inSec: scopedIn, message: raw.message || "ok", bytes: raw.data && raw.data.bytes };
+    } catch (e) {
+      return { ok: false, path: wavPath, inSec: Number(inSec) || 0, message: String(e && e.message ? e.message : e) };
+    }
+  }
+  async function analyzeTrackPasses(label, mediaPath, streamIndex, clip, timelineTruth, exportStartSec, ui, minSilenceSec, talkSec, ji, durSec, makeTrackPassProgress) {
+    var p20 = null, p80 = null, thresh, sourceRanges, mapped;
+    if (ui.mode === "manual") {
+      thresh = ui.manualDb; if (isNaN(thresh)) thresh = -40;
+      log(label + " Manual threshold=" + thresh + "dB (skip Pass A)");
+    } else {
+      log(label + " Pass A (astats) start…");
+      var adapted = computeAdaptiveThreshold(
+        await runAstats(mediaPath, streamIndex, makeTrackPassProgress(ji, "Analyzing " + label + " Pass A (astats)...", 0, durSec)),
+        -40
+      );
+      thresh = adapted.threshold; p20 = adapted.noiseFloor; p80 = adapted.speechLevel;
+      log(label + " Pass A (astats) done · P20=" + (p20 == null ? "n/a" : p20) +
+        " P80=" + (p80 == null ? "n/a" : p80) + " thresh=" + thresh + "dB");
+      await yieldUi(20);
+    }
+    log(label + " Pass B (silencedetect) start @ " + thresh + "dB…");
+    sourceRanges = await runSilenceDetect(
+      mediaPath,
+      streamIndex,
+      thresh,
+      minSilenceSec,
+      makeTrackPassProgress(ji, "Analyzing " + label + " Pass B (silence)...", 1, durSec)
+    );
+    if (timelineTruth) {
+      mapped = absorbShortTalk(mapExportSilenceToTimeline(sourceRanges, exportStartSec), talkSec);
+    } else {
+      mapped = absorbShortTalk(mapClipSilenceToTimeline(clip, sourceRanges), talkSec);
+    }
+    mapped = mergeRanges(mapped);
+    return { mapped: mapped, thresh: thresh, p20: p20, p80: p80 };
+  }
   async function analyze() {
     if (!sequenceCache) throw new Error("Refresh sequence first.");
     var minSilenceSec = Math.max(0.05, numInput("minSilenceMs", 350) / 1000);
     var talkSec = Math.max(0, numInput("minTalkMs", 200) / 1000);
     var tracks = sequenceCache.audioTracks || [], clips = sequenceCache.audioClips || [], ti;
     var jobs = [], path, ji, totalRanges = 0;
+    var tempWavs = [];
     perTrackRanges = {};
     setProgress(5, "Starting audio analysis...", "active");
     for (ti = 0; ti < tracks.length; ti++) {
@@ -995,6 +1086,10 @@
       setProgress(100, "Analysis complete · 0 silence ranges", "done");
       return perTrackRanges;
     }
+    var seqIn = Number(sequenceCache.inPointSeconds);
+    var seqOut = Number(sequenceCache.outPointSeconds);
+    var scopeIn = (!isNaN(seqIn) && !isNaN(seqOut) && seqOut > seqIn) ? seqIn : null;
+    var scopeOut = (scopeIn !== null) ? seqOut : null;
     var totalJobs = jobs.length || 1;
     function trackSpan(jobIndex) {
       var start = 10 + (jobIndex / totalJobs) * 80;
@@ -1019,80 +1114,91 @@
         setProgress(pct, labelText, "active");
       };
     }
-    for (ji = 0; ji < jobs.length; ji++) {
-      var job = jobs[ji];
-      idx = job.idx; ui = job.ui; clip = job.clip; label = job.label;
-      var streamIndex = Number(ui.streamIndex);
-      if (isNaN(streamIndex) || streamIndex < 0) streamIndex = Number(clip.sourceAudioStreamIndex);
-      if (isNaN(streamIndex) || streamIndex < 0) streamIndex = 0;
-      applyStreamToClips(idx, streamIndex);
-      var sc = streamCountForPath(clip.mediaPath);
-      var durSec = clipAnalyzeDurationSec(clip);
-      var span0 = trackSpan(ji);
-      setProgress(Math.floor(span0.start), "Analyzing " + label + " (" + (ji + 1) + "/" + totalJobs + ")...", "active");
-      log("Queued " + label + " -> 0:a:" + streamIndex +
-        (sc ? " (of " + sc + " streams)" : "") + " · " + clip.mediaPath);
-      await yieldUi(20);
-      var p20 = null, p80 = null, thresh;
-      if (ui.mode === "manual") {
-        thresh = ui.manualDb; if (isNaN(thresh)) thresh = -40;
-        log(label + " Manual threshold=" + thresh + "dB (skip Pass A)");
-        setProgress(Math.floor(span0.start + (span0.end - span0.start) * 0.5), "Analyzing " + label + " (Pass B)...", "active");
-      } else {
-        log(label + " Pass A (astats) start…");
-        var adapted = computeAdaptiveThreshold(
-          await runAstats(
-            clip.mediaPath,
-            streamIndex,
-            makeTrackPassProgress(ji, "Analyzing " + label + " Pass A (astats)...", 0, durSec)
-          ),
-          -40
+    try {
+      await loadHost();
+      for (ji = 0; ji < jobs.length; ji++) {
+        var job = jobs[ji];
+        idx = job.idx; ui = job.ui; clip = job.clip; label = job.label;
+        var streamIndex = Number(ui.streamIndex);
+        if (isNaN(streamIndex) || streamIndex < 0) streamIndex = Number(clip.sourceAudioStreamIndex);
+        if (isNaN(streamIndex) || streamIndex < 0) streamIndex = 0;
+        applyStreamToClips(idx, streamIndex);
+        var sc = streamCountForPath(clip.mediaPath);
+        var durSec = clipAnalyzeDurationSec(clip);
+        if (scopeIn !== null && scopeOut !== null) durSec = Math.max(0.01, scopeOut - scopeIn);
+        var span0 = trackSpan(ji);
+        setProgress(Math.floor(span0.start), "Analyzing " + label + " (" + (ji + 1) + "/" + totalJobs + ")...", "active");
+        log("Queued " + label + " · preferring timeline-truth solo WAV, fallback 0:a:" + streamIndex +
+          (sc ? " (of " + sc + " streams)" : "") + " · " + clip.mediaPath);
+        await yieldUi(20);
+
+        var analyzePath = clip.mediaPath;
+        var analyzeStream = streamIndex;
+        var timelineTruth = false;
+        var exportStartSec = 0;
+        setProgress(Math.floor(span0.start), "Rendering solo WAV for " + label + "...", "active");
+        var solo = await tryRenderSoloTrackWav(idx, scopeIn, scopeOut);
+        if (solo.path) tempWavs.push(solo.path);
+        if (solo.ok) {
+          analyzePath = solo.path;
+          analyzeStream = 0;
+          timelineTruth = true;
+          exportStartSec = solo.inSec || 0;
+          log(label + " timeline-truth solo WAV OK · " + solo.path +
+            (solo.bytes != null ? (" · " + solo.bytes + " bytes") : ""));
+        } else {
+          log(label + " solo WAV unavailable → fallback -map 0:a:" + streamIndex + " (" + (solo.message || "fail") + ")");
+        }
+        await yieldUi(20);
+
+        var passResult = null;
+        try {
+          passResult = await analyzeTrackPasses(
+            label, analyzePath, analyzeStream, clip, timelineTruth, exportStartSec,
+            ui, minSilenceSec, talkSec, ji, durSec, makeTrackPassProgress
+          );
+        } catch (analErr) {
+          if (timelineTruth) {
+            log(label + " timeline-truth FFmpeg failed → fallback -map 0:a:" + streamIndex + " (" +
+              String(analErr && analErr.message ? analErr.message : analErr) + ")");
+            timelineTruth = false;
+            analyzePath = clip.mediaPath;
+            analyzeStream = streamIndex;
+            exportStartSec = 0;
+            passResult = await analyzeTrackPasses(
+              label, analyzePath, analyzeStream, clip, false, 0,
+              ui, minSilenceSec, talkSec, ji, clipAnalyzeDurationSec(clip), makeTrackPassProgress
+            );
+          } else {
+            throw analErr;
+          }
+        }
+        var mapped = passResult.mapped;
+        perTrackRanges[String(idx)] = mapped;
+        setCount(idx, mapped.length);
+        totalRanges += mapped.length;
+        setProgress(
+          Math.floor(span0.end > 90 ? 90 : span0.end),
+          "Analyzed " + (ji + 1) + "/" + totalJobs + " tracks · " + label,
+          "active"
         );
-        thresh = adapted.threshold; p20 = adapted.noiseFloor; p80 = adapted.speechLevel;
-        log(label + " Pass A (astats) done · P20=" + (p20 == null ? "n/a" : p20) +
-          " P80=" + (p80 == null ? "n/a" : p80) + " thresh=" + thresh + "dB");
+        log(label + " Pass B (silencedetect) done · silences=" + mapped.length +
+          " · mode=" + (timelineTruth ? "timeline-truth" : "source-map"));
+        var sample = mapped.slice(0, 3).map(function (r) {
+          return "[" + r.start.toFixed(3) + ", " + r.end.toFixed(3) + "]";
+        }).join(", ");
+        log(label + " stream=" + analyzeStream +
+          " inPoint=" + Number(clip.inPointSeconds || 0).toFixed(3) +
+          " P20=" + (passResult.p20 == null ? "n/a" : passResult.p20) +
+          " P80=" + (passResult.p80 == null ? "n/a" : passResult.p80) +
+          " thresh=" + passResult.thresh + "dB sample=" + (sample || "(none)"));
         await yieldUi(20);
       }
-      log(label + " Pass B (silencedetect) start @ " + thresh + "dB…");
-      var mapped = absorbShortTalk(
-        mapClipSilenceToTimeline(
-          clip,
-          await runSilenceDetect(
-            clip.mediaPath,
-            streamIndex,
-            thresh,
-            minSilenceSec,
-            makeTrackPassProgress(
-              ji,
-              "Analyzing " + label + " Pass B (silence)...",
-              1,
-              durSec
-            )
-          )
-        ),
-        talkSec
-      );
-      mapped = mergeRanges(mapped);
-      perTrackRanges[String(idx)] = mapped;
-      setCount(idx, mapped.length);
-      totalRanges += mapped.length;
-      setProgress(
-        Math.floor(span0.end > 90 ? 90 : span0.end),
-        "Analyzed " + (ji + 1) + "/" + totalJobs + " tracks · " + label,
-        "active"
-      );
-      log(label + " Pass B (silencedetect) done · silences=" + mapped.length);
-      var sample = mapped.slice(0, 3).map(function (r) {
-        return "[" + r.start.toFixed(3) + ", " + r.end.toFixed(3) + "]";
-      }).join(", ");
-      log(label + " stream=" + streamIndex +
-        " inPoint=" + Number(clip.inPointSeconds || 0).toFixed(3) +
-        " P20=" + (p20 == null ? "n/a" : p20) + " P80=" + (p80 == null ? "n/a" : p80) +
-        " thresh=" + thresh + "dB sample=" + (sample || "(none)"));
-      await yieldUi(20);
+      setProgress(100, "Analysis complete · " + totalRanges + " silence ranges", "done");
+      return perTrackRanges;
+    } finally {
+      cleanupTempFiles(tempWavs);
     }
-    setProgress(100, "Analysis complete · " + totalRanges + " silence ranges", "done");
-    return perTrackRanges;
   }
   async function refreshSequence(opts) {
     opts = opts || {};
