@@ -365,8 +365,14 @@ function mazFindVideoByMediaOverlap(seq, aClip) {
 function mazFindAudioByMediaOverlap(seq, aClip, excludeTrackIdx) {
   return mazFindTracksByMediaOverlap(seq, aClip, "audio", excludeTrackIdx);
 }
-function mazCharGroup(seq, trackIdx) {
+/**
+ * Build the cut group for an analysis audio track.
+ * Official Silences 1:1 default: target audio + linked video only.
+ * Tier-2 sibling-audio media-overlap is opt-in via cutSiblingAudio (default false).
+ */
+function mazCharGroup(seq, trackIdx, cutSiblingAudio) {
   var aMap = {}, vMap = {}, ti = Number(trackIdx), method = "none";
+  var allowSiblingAudio = !!cutSiblingAudio;
   aMap[ti] = true;
   try {
     var tr = mazDom(seq, "audio", ti), c;
@@ -385,11 +391,12 @@ function mazCharGroup(seq, trackIdx) {
         for (fi = 0; fi < fallbackV.length; fi++) vMap[fallbackV[fi]] = true;
         if (fallbackV.length) method = method === "linked" ? "linked+media" : "media";
       }
-      // Tier 2 audio: always include sibling A tracks from same source media + overlap
-      // so dual-mono / stereo pairs form full V+A+A bundles (e.g. V3+A1+A2).
-      var fallbackA = mazFindAudioByMediaOverlap(seq, clip, ti), ai;
-      for (ai = 0; ai < fallbackA.length; ai++) aMap[fallbackA[ai]] = true;
-      if (fallbackA.length) method = method === "none" ? "media" : (method.indexOf("media") >= 0 ? method : method + "+media");
+      // Tier 2 audio: sibling A from same source media + overlap (Official off by default)
+      if (allowSiblingAudio) {
+        var fallbackA = mazFindAudioByMediaOverlap(seq, clip, ti), ai;
+        for (ai = 0; ai < fallbackA.length; ai++) aMap[fallbackA[ai]] = true;
+        if (fallbackA.length) method = method === "none" ? "media" : (method.indexOf("media") >= 0 ? method : method + "+media");
+      }
     }
   } catch (e) {}
   return { audio: mazKeys(aMap), video: mazKeys(vMap), method: method };
@@ -653,11 +660,37 @@ function mazIsolate(seq, qeSeq, audioIdx, videoIdx) {
   }
   kind("audio", audioIdx || []); kind("video", videoIdx || []);
 }
+/** Official Eu near-edge test: |anchor - x| <= eps (eps = 0.005s). */
+function mazNearEdge(anchor, x, eps) {
+  var a = Number(anchor), v = Number(x), e = Number(eps);
+  if (isNaN(a) || isNaN(v)) return false;
+  if (isNaN(e) || e < 0) e = 0.005;
+  return (a - e) <= v && v <= (a + e);
+}
+/**
+ * Official Eu margin shrink: start += marginBefore, end -= marginAfter.
+ * Skip margins within 0.005s of sequence start/end. mb=marginBefore, ma=marginAfter.
+ */
 function mazPrepareRanges(raw, mb, ma, seqDur, minS) {
   var prepared = [], i; if (!raw || !raw.length) return prepared;
+  var marginBefore = Number(mb); if (isNaN(marginBefore)) marginBefore = 0;
+  var marginAfter = Number(ma); if (isNaN(marginAfter)) marginAfter = 0;
+  var dur = Number(seqDur); if (isNaN(dur) || dur < 0) dur = 0;
+  var eps = 0.005;
   for (i = 0; i < raw.length; i++) {
-    if (!raw[i]) continue; var s = Number(raw[i].start) + ma, e = Number(raw[i].end) - mb;
-    if (isNaN(s) || isNaN(e)) continue; if (s < 0) s = 0; if (seqDur > 0 && e > seqDur) e = seqDur;
+    if (!raw[i]) continue;
+    var F = Number(raw[i].start), R = Number(raw[i].end);
+    if (isNaN(F) || isNaN(R)) continue;
+    var nearStart = mazNearEdge(0, F, eps);
+    var nearEnd = dur > 0 ? mazNearEdge(dur, R, eps) : false;
+    // Official Eu: newStart = nearStart ? F : min(duration, F + marginBefore)
+    var s = nearStart ? F : F + marginBefore;
+    if (!nearStart && dur > 0 && s > dur) s = dur;
+    // Official Eu: newEnd = nearEnd ? R : max(0, R - marginAfter)
+    var e = nearEnd ? R : R - marginAfter;
+    if (!nearEnd && e < 0) e = 0;
+    if (s < 0) s = 0;
+    if (dur > 0 && e > dur) e = dur;
     if (e > s) prepared.push({ start: s, end: e });
   }
   prepared.sort(function (a, b) { return a.start - b.start; });
@@ -668,6 +701,13 @@ function mazPrepareRanges(raw, mb, ma, seqDur, minS) {
   }
   var out = []; for (i = 0; i < merged.length; i++) if ((merged[i].end - merged[i].start) >= minS) out.push(merged[i]);
   out.sort(function (a, b) { return b.start - a.start; }); return out;
+}
+/** Snap seconds to exact sequence frame boundary: round(sec * fps) / fps. */
+function mazSnapToFrame(sec, fps) {
+  var f = Number(fps); if (!f || f <= 0 || isNaN(f)) f = 25;
+  var s = Number(sec); if (isNaN(s)) return 0;
+  if (s < 0) s = 0;
+  return Math.round(s * f) / f;
 }
 function mazRazorTracks(qeSeq, seconds, fps, audioIdx, videoIdx) {
   var tc = mazTc(seconds, fps), ticks = String(Math.round(Number(seconds) * MAZ_TICKS));
@@ -1658,6 +1698,8 @@ function runAutoCut(paramsJson) {
     var marginBeforeSec = Number(params.marginBeforeSec); if (isNaN(marginBeforeSec)) marginBeforeSec = 0.08;
     var marginAfterSec = Number(params.marginAfterSec); if (isNaN(marginAfterSec)) marginAfterSec = 0.08;
     var minSilenceSec = Number(params.minSilenceSec); if (isNaN(minSilenceSec)) minSilenceSec = 0.35;
+    // Official 1:1 default: do not pull sibling audio via media-overlap unless explicitly enabled
+    var cutSiblingAudio = !!params.cutSiblingAudio;
     var perTrackIndependent = !!params.perTrackIndependent, silenceMode = params.silenceMode ? String(params.silenceMode) : "keepSpaces";
     var et = [], ei; for (ei = 0; ei < enabled.length; ei++) { var en = Number(enabled[ei]); if (!isNaN(en) && en >= 0) et.push(en); } enabled = et;
     if ((perTrackIndependent || enabled.length > 1) && silenceMode !== "keepSpaces") silenceMode = "keepSpaces";
@@ -1674,6 +1716,7 @@ function runAutoCut(paramsJson) {
     for (tk = 0; tk < keys.length; tk++) {
       var preIdx = keys[tk];
       var preRaw = perTrack[String(preIdx)] || [];
+      // Eu parity: mb=marginBefore, ma=marginAfter → start+=before, end-=after
       var preWork = mazPrepareRanges(preRaw, marginBeforeSec, marginAfterSec, seqDur, minSilenceSec);
       totalCuts += preWork.length;
       prepared.push({ trackIdx: preIdx, work: preWork });
@@ -1683,7 +1726,7 @@ function runAutoCut(paramsJson) {
     for (tk = 0; tk < prepared.length; tk++) {
       var trackIdx = prepared[tk].trackIdx, trackName = "A" + (trackIdx + 1);
       var work = prepared[tk].work;
-      var group = mazCharGroup(seq, trackIdx);
+      var group = mazCharGroup(seq, trackIdx, cutSiblingAudio);
       var wasLinked = mazGroupWasLinked(seq, group);
       linkGroups.push({
         audio: group.audio.slice(0),
@@ -1703,6 +1746,7 @@ function runAutoCut(paramsJson) {
         isolatedGroup: { audio: group.audio, video: group.video },
         linkMethod: group.method || "none",
         wasLinked: wasLinked,
+        cutSiblingAudio: cutSiblingAudio,
         linkedLabels: [], errors: []
       };
       var li, labels = []; for (li = 0; li < group.video.length; li++) labels.push("V" + (group.video[li] + 1));
@@ -1722,16 +1766,25 @@ function runAutoCut(paramsJson) {
             );
           }
           try {
-            var rz1 = mazRazorTracks(qeSeq, work[r].start, fps, group.audio, group.video);
-            var rz2 = mazRazorTracks(qeSeq, work[r].end, fps, group.audio, group.video);
+            // Frame-accurate snap before razor/lift (Official batch-cut frame list parity)
+            var cutStart = mazSnapToFrame(work[r].start, fps);
+            var cutEnd = mazSnapToFrame(work[r].end, fps);
+            if (!(cutEnd > cutStart)) {
+              var skipMsg = "Skipped zero-width frame window on " + trackName + " [" + cutStart.toFixed(5) + "," + cutEnd.toFixed(5) + "]";
+              summary.errors.push(skipMsg);
+              errors.push({ trackIndex: trackIdx, trackName: trackName, start: cutStart, end: cutEnd, error: skipMsg });
+              continue;
+            }
+            var rz1 = mazRazorTracks(qeSeq, cutStart, fps, group.audio, group.video);
+            var rz2 = mazRazorTracks(qeSeq, cutEnd, fps, group.audio, group.video);
             summary.razorsApplied += (rz1.razored || 0) + (rz2.razored || 0);
-            var lifted = mazLiftWindow(qeSeq, work[r].start, work[r].end, group.audio, group.video);
+            var lifted = mazLiftWindow(qeSeq, cutStart, cutEnd, group.audio, group.video);
             summary.clipsLifted += lifted;
             if (lifted <= 0) {
-              var miss = "No clips lifted on " + trackName + " [" + work[r].start.toFixed(3) + "," + work[r].end.toFixed(3) + "] group=" + labels.join("+");
-              summary.errors.push(miss); errors.push({ trackIndex: trackIdx, trackName: trackName, start: work[r].start, end: work[r].end, error: miss });
+              var miss = "No clips lifted on " + trackName + " [" + cutStart.toFixed(3) + "," + cutEnd.toFixed(3) + "] group=" + labels.join("+");
+              summary.errors.push(miss); errors.push({ trackIndex: trackIdx, trackName: trackName, start: cutStart, end: cutEnd, error: miss });
             } else {
-              deletedCount++; deletedSeconds += (work[r].end - work[r].start); summary.regionsCut++;
+              deletedCount++; deletedSeconds += (cutEnd - cutStart); summary.regionsCut++;
             }
           } catch (rangeErr) {
             var em = String(rangeErr); summary.errors.push(em);
@@ -1752,6 +1805,7 @@ function runAutoCut(paramsJson) {
       deletedCount: deletedCount,
       deletedSeconds: deletedSeconds,
       silenceMode: silenceMode,
+      cutSiblingAudio: cutSiblingAudio,
       forcedKeepSpaces: (perTrackIndependent || enabled.length > 1),
       trackSummaries: summaries,
       errors: errors,
