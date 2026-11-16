@@ -1516,7 +1516,9 @@
         silenceMode: "keepSpaces",
         perTrackIndependent: enabled.length > 1,
         cutLinkedItems: true,
-        clearInOut: true
+        clearInOut: true,
+        // Official Stage-4 1:1 default: linked V+A only (no sibling-A media-overlap)
+        cutSiblingAudio: false
       };
       var raw = await evalHost('runAutoCut("' + esc(JSON.stringify(params)) + '")', TIMEOUT_HEAVY_MS);
       var result = parseHost(raw);
