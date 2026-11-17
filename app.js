@@ -1158,11 +1158,21 @@
     }
     return parseSilence(out);
   }
+  /**
+   * Premiere unset In/Out sentinel is ~-400000. Treat as 0 for exportStartSec / scopeIn base.
+   */
+  function sanitizeSeqTimeSec(sec) {
+    var n = Number(sec);
+    if (!Number.isFinite(n) || n < 0 || n <= -399999) return 0;
+    return n;
+  }
   function mapExportSilenceToTimeline(sourceRanges, exportStartSec) {
-    var mapped = [], off = Number(exportStartSec) || 0, i;
+    var mapped = [], off = Math.max(0, Number(exportStartSec) || 0), i;
+    if (!Number.isFinite(off) || off < 0 || off <= -399999) off = 0;
+    off = Math.max(0, off);
     for (i = 0; i < (sourceRanges || []).length; i++) {
       var s = off + Number(sourceRanges[i].start), e = off + Number(sourceRanges[i].end);
-      if (!isNaN(s) && !isNaN(e) && e > s) mapped.push({ start: s, end: e });
+      if (!isNaN(s) && !isNaN(e) && e > s && s >= 0) mapped.push({ start: s, end: e });
     }
     return mapped;
   }
@@ -1275,10 +1285,14 @@
       setProgress(100, "Analysis complete · 0 silence ranges", "done");
       return perTrackRanges;
     }
-    var seqIn = Number(sequenceCache.inPointSeconds);
-    var seqOut = Number(sequenceCache.outPointSeconds);
-    var scopeIn = (!isNaN(seqIn) && !isNaN(seqOut) && seqOut > seqIn) ? seqIn : null;
-    var scopeOut = (scopeIn !== null) ? seqOut : null;
+    // Unset Premiere In/Out (~-400000) must not scope solo export or shift timeline-truth offsets
+    var scopeInVal = sanitizeSeqTimeSec(sequenceCache.inPointSeconds);
+    var seqOutRaw = Number(sequenceCache.outPointSeconds);
+    var scopeIn = null, scopeOut = null;
+    if (Number.isFinite(seqOutRaw) && seqOutRaw > scopeInVal && seqOutRaw < 399999) {
+      scopeIn = scopeInVal;
+      scopeOut = seqOutRaw;
+    }
     var totalJobs = jobs.length || 1;
     function trackSpan(jobIndex) {
       var start = 10 + (jobIndex / totalJobs) * 80;
@@ -1332,9 +1346,10 @@
           analyzePath = solo.path;
           analyzeStream = 0;
           timelineTruth = true;
-          exportStartSec = solo.inSec || 0;
+          exportStartSec = sanitizeSeqTimeSec(solo.inSec);
           log(label + " timeline-truth solo WAV OK · " + solo.path +
-            (solo.bytes != null ? (" · " + solo.bytes + " bytes") : ""));
+            (solo.bytes != null ? (" · " + solo.bytes + " bytes") : "") +
+            " · exportStartSec=" + exportStartSec);
         } else {
           log(label + " solo WAV unavailable → fallback -map 0:a:" + streamIndex + " (" + (solo.message || "fail") + ")");
         }
