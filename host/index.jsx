@@ -365,8 +365,14 @@ function mazFindVideoByMediaOverlap(seq, aClip) {
 function mazFindAudioByMediaOverlap(seq, aClip, excludeTrackIdx) {
   return mazFindTracksByMediaOverlap(seq, aClip, "audio", excludeTrackIdx);
 }
-function mazCharGroup(seq, trackIdx) {
+/**
+ * Build the cut group for an analysis audio track.
+ * Official Silences 1:1 default: target audio + linked video only.
+ * Tier-2 sibling-audio media-overlap is opt-in via cutSiblingAudio (default false).
+ */
+function mazCharGroup(seq, trackIdx, cutSiblingAudio) {
   var aMap = {}, vMap = {}, ti = Number(trackIdx), method = "none";
+  var allowSiblingAudio = !!cutSiblingAudio;
   aMap[ti] = true;
   try {
     var tr = mazDom(seq, "audio", ti), c;
@@ -385,11 +391,12 @@ function mazCharGroup(seq, trackIdx) {
         for (fi = 0; fi < fallbackV.length; fi++) vMap[fallbackV[fi]] = true;
         if (fallbackV.length) method = method === "linked" ? "linked+media" : "media";
       }
-      // Tier 2 audio: always include sibling A tracks from same source media + overlap
-      // so dual-mono / stereo pairs form full V+A+A bundles (e.g. V3+A1+A2).
-      var fallbackA = mazFindAudioByMediaOverlap(seq, clip, ti), ai;
-      for (ai = 0; ai < fallbackA.length; ai++) aMap[fallbackA[ai]] = true;
-      if (fallbackA.length) method = method === "none" ? "media" : (method.indexOf("media") >= 0 ? method : method + "+media");
+      // Tier 2 audio: sibling A from same source media + overlap (Official off by default)
+      if (allowSiblingAudio) {
+        var fallbackA = mazFindAudioByMediaOverlap(seq, clip, ti), ai;
+        for (ai = 0; ai < fallbackA.length; ai++) aMap[fallbackA[ai]] = true;
+        if (fallbackA.length) method = method === "none" ? "media" : (method.indexOf("media") >= 0 ? method : method + "+media");
+      }
     }
   } catch (e) {}
   return { audio: mazKeys(aMap), video: mazKeys(vMap), method: method };
@@ -653,11 +660,37 @@ function mazIsolate(seq, qeSeq, audioIdx, videoIdx) {
   }
   kind("audio", audioIdx || []); kind("video", videoIdx || []);
 }
+/** Official Eu near-edge test: |anchor - x| <= eps (eps = 0.005s). */
+function mazNearEdge(anchor, x, eps) {
+  var a = Number(anchor), v = Number(x), e = Number(eps);
+  if (isNaN(a) || isNaN(v)) return false;
+  if (isNaN(e) || e < 0) e = 0.005;
+  return (a - e) <= v && v <= (a + e);
+}
+/**
+ * Official Eu margin shrink: start += marginBefore, end -= marginAfter.
+ * Skip margins within 0.005s of sequence start/end. mb=marginBefore, ma=marginAfter.
+ */
 function mazPrepareRanges(raw, mb, ma, seqDur, minS) {
   var prepared = [], i; if (!raw || !raw.length) return prepared;
+  var marginBefore = Number(mb); if (isNaN(marginBefore)) marginBefore = 0;
+  var marginAfter = Number(ma); if (isNaN(marginAfter)) marginAfter = 0;
+  var dur = Number(seqDur); if (isNaN(dur) || dur < 0) dur = 0;
+  var eps = 0.005;
   for (i = 0; i < raw.length; i++) {
-    if (!raw[i]) continue; var s = Number(raw[i].start) + ma, e = Number(raw[i].end) - mb;
-    if (isNaN(s) || isNaN(e)) continue; if (s < 0) s = 0; if (seqDur > 0 && e > seqDur) e = seqDur;
+    if (!raw[i]) continue;
+    var F = Number(raw[i].start), R = Number(raw[i].end);
+    if (isNaN(F) || isNaN(R)) continue;
+    var nearStart = mazNearEdge(0, F, eps);
+    var nearEnd = dur > 0 ? mazNearEdge(dur, R, eps) : false;
+    // Official Eu: newStart = nearStart ? F : min(duration, F + marginBefore)
+    var s = nearStart ? F : F + marginBefore;
+    if (!nearStart && dur > 0 && s > dur) s = dur;
+    // Official Eu: newEnd = nearEnd ? R : max(0, R - marginAfter)
+    var e = nearEnd ? R : R - marginAfter;
+    if (!nearEnd && e < 0) e = 0;
+    if (s < 0) s = 0;
+    if (dur > 0 && e > dur) e = dur;
     if (e > s) prepared.push({ start: s, end: e });
   }
   prepared.sort(function (a, b) { return a.start - b.start; });
@@ -668,6 +701,13 @@ function mazPrepareRanges(raw, mb, ma, seqDur, minS) {
   }
   var out = []; for (i = 0; i < merged.length; i++) if ((merged[i].end - merged[i].start) >= minS) out.push(merged[i]);
   out.sort(function (a, b) { return b.start - a.start; }); return out;
+}
+/** Snap seconds to exact sequence frame boundary: round(sec * fps) / fps. */
+function mazSnapToFrame(sec, fps) {
+  var f = Number(fps); if (!f || f <= 0 || isNaN(f)) f = 25;
+  var s = Number(sec); if (isNaN(s)) return 0;
+  if (s < 0) s = 0;
+  return Math.round(s * f) / f;
 }
 function mazRazorTracks(qeSeq, seconds, fps, audioIdx, videoIdx) {
   var tc = mazTc(seconds, fps), ticks = String(Math.round(Number(seconds) * MAZ_TICKS));
@@ -926,6 +966,285 @@ function mazBackupBinChildCount(bin) {
     if (bin && bin.children && bin.children.numItems !== undefined) return Number(bin.children.numItems) || 0;
   } catch (e) {}
   return -1;
+}
+/** Read track mute via isMuted() / mute property (Official solo-prep parity). */
+function mazTrackIsMuted(track) {
+  try { if (track && typeof track.isMuted === "function") return !!track.isMuted(); } catch (e) {}
+  try { if (track && track.mute !== undefined) return !!track.mute; } catch (e2) {}
+  return false;
+}
+/** Write track mute via setMute(1|0) with mute-property fallback. */
+function mazTrackSetMute(track, muted) {
+  var on = muted ? 1 : 0;
+  try { if (track && typeof track.setMute === "function") { track.setMute(on); return true; } } catch (e) {}
+  try { if (track && typeof track.setMute === "function") { track.setMute(!!muted); return true; } } catch (e2) {}
+  try { if (track) { track.mute = !!muted; return true; } } catch (e3) {}
+  return false;
+}
+/**
+ * Native Premiere Waveform Audio exporter FourCCs (NOT Dbx 1VWC/4VWC):
+ * ExporterClassID 1061109567 = '????', ExporterFileType 1463899717 = 'WAVE'.
+ * Dbx temp .epr was rejected by exportAsMediaDirect (ok=true, bytes=0).
+ */
+function mazEprFileUsable(f) {
+  try {
+    if (!f || !f.exists) return false;
+    var n = Number(f.length);
+    return !isNaN(n) && n > 200;
+  } catch (e) { return false; }
+}
+function mazEprNameScore(name) {
+  var n = String(name || "").toLowerCase();
+  var score = 0;
+  if (n.indexOf("waveform") >= 0) score += 40;
+  if (n.indexOf("wav") >= 0) score += 20;
+  if (n.indexOf("16khz") >= 0 || n.indexOf("16 khz") >= 0 || n.indexOf("16000") >= 0) score += 30;
+  if (n.indexOf("48khz") >= 0 || n.indexOf("48 khz") >= 0) score += 15;
+  if (n.indexOf("16-bit") >= 0 || n.indexOf("16bit") >= 0 || n.indexOf("16 bit") >= 0) score += 10;
+  if (n.indexOf("mono") >= 0) score += 12;
+  if (n.indexOf("audio") >= 0) score += 5;
+  return score;
+}
+function mazCollectEprMatches(folder, depth, out) {
+  if (!folder || depth > 6) return;
+  var items = null, i, it, name;
+  try { items = folder.getFiles(); } catch (e) { return; }
+  if (!items || !items.length) return;
+  for (i = 0; i < items.length; i++) {
+    it = items[i];
+    if (!it) continue;
+    try {
+      if (it instanceof Folder) {
+        mazCollectEprMatches(it, depth + 1, out);
+        continue;
+      }
+      name = String(it.name || "");
+      if (!/\.epr$/i.test(name)) continue;
+      if (!/(waveform|wav|48khz|16khz|16-bit|wave)/i.test(name)) continue;
+      if (!mazEprFileUsable(it)) continue;
+      out.push({ file: it, score: mazEprNameScore(name), path: String(it.fsName || "") });
+    } catch (e2) {}
+  }
+}
+function mazPushSearchRoot(list, folder) {
+  try {
+    if (folder && (folder instanceof Folder) && folder.exists) list.push(folder);
+  } catch (e) {}
+}
+/**
+ * Locate a native Premiere/AME Waveform Audio .epr (MediaIO systempresets / EncoderPresets).
+ * Cached on $.global.__mazWavEprCache for the ExtendScript session.
+ * @returns {File|null}
+ */
+function mazFindPremiereWavEpr() {
+  try {
+    if (typeof $ !== "undefined" && $ && $.global && $.global.__mazWavEprCache) {
+      var cached = new File(String($.global.__mazWavEprCache));
+      if (mazEprFileUsable(cached)) return cached;
+      try { $.global.__mazWavEprCache = null; } catch (c0) {}
+    }
+  } catch (c1) {}
+
+  var roots = [], matches = [], i, best = null, years = ["2026", "2025", "2024", "2023", "2022"], yi, base;
+  var products = ["Adobe Premiere Pro", "Adobe Media Encoder"];
+
+  // 1) Exact MediaIO WAVE + EncoderPresets folders (fast path)
+  for (yi = 0; yi < years.length; yi++) {
+    for (i = 0; i < products.length; i++) {
+      base = "C:/Program Files/Adobe/" + products[i] + " " + years[yi];
+      try { mazPushSearchRoot(roots, new Folder(base + "/MediaIO/systempresets/3F3F3F3F_57415645")); } catch (e0) {}
+      try { mazPushSearchRoot(roots, new Folder(base + "/MediaIO/systempresets")); } catch (e1) {}
+      try { mazPushSearchRoot(roots, new Folder(base + "/Settings/EncoderPresets")); } catch (e2) {}
+    }
+  }
+
+  // 2) Folder.appPackage / commonFiles / Documents (version-agnostic)
+  try {
+    if (Folder.appPackage && Folder.appPackage.exists) {
+      mazPushSearchRoot(roots, new Folder(Folder.appPackage.fsName + "/MediaIO/systempresets/3F3F3F3F_57415645"));
+      mazPushSearchRoot(roots, new Folder(Folder.appPackage.fsName + "/MediaIO/systempresets"));
+      mazPushSearchRoot(roots, new Folder(Folder.appPackage.fsName + "/Settings/EncoderPresets"));
+    }
+  } catch (e3) {}
+  try {
+    if (Folder.commonFiles && Folder.commonFiles.exists) {
+      mazPushSearchRoot(roots, new Folder(Folder.commonFiles.fsName + "/Adobe"));
+    }
+  } catch (e4) {}
+  try {
+    if (Folder.myDocuments && Folder.myDocuments.exists) {
+      mazPushSearchRoot(roots, new Folder(Folder.myDocuments.fsName + "/Adobe/Adobe Media Encoder"));
+      mazPushSearchRoot(roots, new Folder(Folder.myDocuments.fsName + "/Adobe/Premiere Pro"));
+    }
+  } catch (e5) {}
+
+  for (i = 0; i < roots.length; i++) {
+    try { mazCollectEprMatches(roots[i], 0, matches); } catch (e6) {}
+  }
+
+  // 3) Last resort: shallow scan of Premiere/AME install roots only
+  if (!matches.length) {
+    var installRoots = [];
+    for (yi = 0; yi < years.length; yi++) {
+      for (i = 0; i < products.length; i++) {
+        try { mazPushSearchRoot(installRoots, new Folder("C:/Program Files/Adobe/" + products[i] + " " + years[yi])); } catch (e7) {}
+      }
+    }
+    try { if (Folder.appPackage) mazPushSearchRoot(installRoots, Folder.appPackage); } catch (e8) {}
+    for (i = 0; i < installRoots.length; i++) {
+      try { mazCollectEprMatches(installRoots[i], 0, matches); } catch (e9) {}
+      if (matches.length) break;
+    }
+  }
+
+  for (i = 0; i < matches.length; i++) {
+    if (!best || matches[i].score > best.score) best = matches[i];
+  }
+  if (!best || !best.file) return null;
+  try {
+    if (typeof $ !== "undefined" && $ && $.global) $.global.__mazWavEprCache = String(best.file.fsName);
+  } catch (c2) {}
+  return best.file;
+}
+function mazNormalizeExportPath(p) {
+  var f = new File(String(p || ""));
+  try { return String(f.fsName || p || ""); } catch (e) { return String(p || ""); }
+}
+function mazSetSeqInOutSeconds(seq, inSec, outSec) {
+  var a = Number(inSec), b = Number(outSec);
+  if (isNaN(a) || isNaN(b) || !(b > a)) return false;
+  var inTicks = Math.round(a * MAZ_TICKS), outTicks = Math.round(b * MAZ_TICKS);
+  try { if (typeof seq.setInPoint === "function") seq.setInPoint(a); } catch (e1) {
+    try { seq.setInPoint(String(inTicks)); } catch (e2) { return false; }
+  }
+  try { if (typeof seq.setOutPoint === "function") seq.setOutPoint(b); } catch (e3) {
+    try { seq.setOutPoint(String(outTicks)); } catch (e4) { return false; }
+  }
+  return true;
+}
+function mazRestoreSeqInOut(seq, origIn, origOut) {
+  try {
+    if (origIn !== null && origIn !== undefined) {
+      if (typeof seq.setInPoint === "function") {
+        try { seq.setInPoint(origIn); } catch (e1) {
+          try { seq.setInPoint(String(origIn)); } catch (e2) {}
+        }
+      }
+    }
+  } catch (e3) {}
+  try {
+    if (origOut !== null && origOut !== undefined) {
+      if (typeof seq.setOutPoint === "function") {
+        try { seq.setOutPoint(origOut); } catch (e4) {
+          try { seq.setOutPoint(String(origOut)); } catch (e5) {}
+        }
+      }
+    }
+  } catch (e6) {}
+}
+/**
+ * Timeline-truth solo WAV export using a native Premiere Waveform Audio .epr
+ * (Dbx 1VWC/4VWC temp presets return ok=true,bytes=0 on stock Premiere).
+ * Snapshots mute + In/Out, mutes all audio except trackIndex, exports via exportAsMediaDirect,
+ * always restores mute/InOut in finally. Caller falls back to -map 0:a:N on failure / missing EPR.
+ */
+function renderSoloTrackWav(trackIndex, outWavPath, inSec, outSec) {
+  var seq = null, eprFile = null, muteSnap = [], i, restored = false;
+  var origIn = null, origOut = null, scoped = false, exportOk = false, outLen = 0;
+  var outFsPath = "", eprFsPath = "";
+  try {
+    if (!app || !app.project || !app.project.activeSequence) {
+      return mazJson(false, "No active sequence.");
+    }
+    seq = app.project.activeSequence;
+    var ti = Number(trackIndex);
+    if (isNaN(ti) || ti < 0) return mazJson(false, "Invalid trackIndex.");
+    var outPath = String(outWavPath || "");
+    if (!outPath) return mazJson(false, "outWavPath required.");
+    outFsPath = mazNormalizeExportPath(outPath);
+    if (!outFsPath) return mazJson(false, "outWavPath required.");
+    var aCount = mazNumTracks(seq, "audio");
+    if (ti >= aCount) return mazJson(false, "trackIndex out of range.");
+
+    eprFile = mazFindPremiereWavEpr();
+    if (!eprFile || !mazEprFileUsable(eprFile)) {
+      throw new Error("No native Premiere Waveform Audio .epr found (MediaIO/systempresets or EncoderPresets)");
+    }
+    eprFsPath = mazNormalizeExportPath(eprFile.fsName);
+
+    for (i = 0; i < aCount; i++) {
+      try {
+        var tr = seq.audioTracks[i];
+        muteSnap.push({ index: i, muted: mazTrackIsMuted(tr) });
+      } catch (snapErr) {
+        muteSnap.push({ index: i, muted: false });
+      }
+    }
+
+    try { origIn = seq.getInPoint ? seq.getInPoint() : seq.inPoint; } catch (gi) { origIn = null; }
+    try { origOut = seq.getOutPoint ? seq.getOutPoint() : seq.outPoint; } catch (go) { origOut = null; }
+
+    for (i = 0; i < aCount; i++) {
+      try {
+        mazTrackSetMute(seq.audioTracks[i], i === ti ? 0 : 1);
+      } catch (muteErr) {}
+    }
+
+    var inN = Number(inSec), outN = Number(outSec);
+    if (!isNaN(inN) && !isNaN(outN) && outN > inN) {
+      scoped = mazSetSeqInOutSeconds(seq, inN, outN);
+    }
+
+    var workAreaType = scoped ? 1 : 0; // 1 = IN_TO_OUT, 0 = ENTIRE
+    if (typeof seq.exportAsMediaDirect !== "function") {
+      throw new Error("exportAsMediaDirect unavailable");
+    }
+    // Ensure parent folder exists for the output WAV
+    try {
+      var outParent = (new File(outFsPath)).parent;
+      if (outParent && !outParent.exists) outParent.create();
+    } catch (mkErr) {}
+    exportOk = !!seq.exportAsMediaDirect(outFsPath, eprFsPath, workAreaType);
+    var outFile = new File(outFsPath);
+    if (outFile.exists) {
+      try { outLen = Number(outFile.length) || 0; } catch (lenErr) { outLen = 0; }
+    }
+    if (!exportOk || outLen < 44) {
+      throw new Error("exportAsMediaDirect failed or empty WAV (ok=" + exportOk + ", bytes=" + outLen + ", epr=" + eprFsPath + ")");
+    }
+    return mazJson(true, "Solo WAV exported.", {
+      trackIndex: ti,
+      outWavPath: outFsPath,
+      eprPath: eprFsPath,
+      eprName: String(eprFile.name || ""),
+      bytes: outLen,
+      scoped: scoped,
+      inSec: scoped ? inN : null,
+      outSec: scoped ? outN : null,
+      exporterClassID: 1061109567,
+      exporterFileType: 1463899717
+    });
+  } catch (e) {
+    return mazJson(false, "renderSoloTrackWav failed: " + String(e), {
+      trackIndex: Number(trackIndex),
+      outWavPath: String(outWavPath || ""),
+      eprPath: eprFsPath || null,
+      error: String(e)
+    });
+  } finally {
+    try {
+      if (seq && muteSnap && muteSnap.length) {
+        for (i = 0; i < muteSnap.length; i++) {
+          try {
+            mazTrackSetMute(seq.audioTracks[muteSnap[i].index], muteSnap[i].muted ? 1 : 0);
+          } catch (rm) {}
+        }
+        restored = true;
+      }
+    } catch (rmAll) {}
+    try { if (seq) mazRestoreSeqInOut(seq, origIn, origOut); } catch (rio) {}
+    // Never delete installed system/user .epr presets — only path cache is session-scoped.
+  }
 }
 function ping() { try { var name = null; try { if (app && app.project && app.project.activeSequence) name = String(app.project.activeSequence.name || ""); } catch (e) {} return mazJson(true, "host ready", { hasApp: typeof app !== "undefined" && !!app, hasProject: !!(app && app.project), activeSequence: name }); } catch (e) { return mazJson(false, "ping failed"); } }
 function getSequenceInfo() {
@@ -1658,6 +1977,8 @@ function runAutoCut(paramsJson) {
     var marginBeforeSec = Number(params.marginBeforeSec); if (isNaN(marginBeforeSec)) marginBeforeSec = 0.08;
     var marginAfterSec = Number(params.marginAfterSec); if (isNaN(marginAfterSec)) marginAfterSec = 0.08;
     var minSilenceSec = Number(params.minSilenceSec); if (isNaN(minSilenceSec)) minSilenceSec = 0.35;
+    // Official 1:1 default: do not pull sibling audio via media-overlap unless explicitly enabled
+    var cutSiblingAudio = !!params.cutSiblingAudio;
     var perTrackIndependent = !!params.perTrackIndependent, silenceMode = params.silenceMode ? String(params.silenceMode) : "keepSpaces";
     var et = [], ei; for (ei = 0; ei < enabled.length; ei++) { var en = Number(enabled[ei]); if (!isNaN(en) && en >= 0) et.push(en); } enabled = et;
     if ((perTrackIndependent || enabled.length > 1) && silenceMode !== "keepSpaces") silenceMode = "keepSpaces";
@@ -1674,6 +1995,7 @@ function runAutoCut(paramsJson) {
     for (tk = 0; tk < keys.length; tk++) {
       var preIdx = keys[tk];
       var preRaw = perTrack[String(preIdx)] || [];
+      // Eu parity: mb=marginBefore, ma=marginAfter → start+=before, end-=after
       var preWork = mazPrepareRanges(preRaw, marginBeforeSec, marginAfterSec, seqDur, minSilenceSec);
       totalCuts += preWork.length;
       prepared.push({ trackIdx: preIdx, work: preWork });
@@ -1683,7 +2005,7 @@ function runAutoCut(paramsJson) {
     for (tk = 0; tk < prepared.length; tk++) {
       var trackIdx = prepared[tk].trackIdx, trackName = "A" + (trackIdx + 1);
       var work = prepared[tk].work;
-      var group = mazCharGroup(seq, trackIdx);
+      var group = mazCharGroup(seq, trackIdx, cutSiblingAudio);
       var wasLinked = mazGroupWasLinked(seq, group);
       linkGroups.push({
         audio: group.audio.slice(0),
@@ -1703,6 +2025,7 @@ function runAutoCut(paramsJson) {
         isolatedGroup: { audio: group.audio, video: group.video },
         linkMethod: group.method || "none",
         wasLinked: wasLinked,
+        cutSiblingAudio: cutSiblingAudio,
         linkedLabels: [], errors: []
       };
       var li, labels = []; for (li = 0; li < group.video.length; li++) labels.push("V" + (group.video[li] + 1));
@@ -1722,16 +2045,25 @@ function runAutoCut(paramsJson) {
             );
           }
           try {
-            var rz1 = mazRazorTracks(qeSeq, work[r].start, fps, group.audio, group.video);
-            var rz2 = mazRazorTracks(qeSeq, work[r].end, fps, group.audio, group.video);
+            // Frame-accurate snap before razor/lift (Official batch-cut frame list parity)
+            var cutStart = mazSnapToFrame(work[r].start, fps);
+            var cutEnd = mazSnapToFrame(work[r].end, fps);
+            if (!(cutEnd > cutStart)) {
+              var skipMsg = "Skipped zero-width frame window on " + trackName + " [" + cutStart.toFixed(5) + "," + cutEnd.toFixed(5) + "]";
+              summary.errors.push(skipMsg);
+              errors.push({ trackIndex: trackIdx, trackName: trackName, start: cutStart, end: cutEnd, error: skipMsg });
+              continue;
+            }
+            var rz1 = mazRazorTracks(qeSeq, cutStart, fps, group.audio, group.video);
+            var rz2 = mazRazorTracks(qeSeq, cutEnd, fps, group.audio, group.video);
             summary.razorsApplied += (rz1.razored || 0) + (rz2.razored || 0);
-            var lifted = mazLiftWindow(qeSeq, work[r].start, work[r].end, group.audio, group.video);
+            var lifted = mazLiftWindow(qeSeq, cutStart, cutEnd, group.audio, group.video);
             summary.clipsLifted += lifted;
             if (lifted <= 0) {
-              var miss = "No clips lifted on " + trackName + " [" + work[r].start.toFixed(3) + "," + work[r].end.toFixed(3) + "] group=" + labels.join("+");
-              summary.errors.push(miss); errors.push({ trackIndex: trackIdx, trackName: trackName, start: work[r].start, end: work[r].end, error: miss });
+              var miss = "No clips lifted on " + trackName + " [" + cutStart.toFixed(3) + "," + cutEnd.toFixed(3) + "] group=" + labels.join("+");
+              summary.errors.push(miss); errors.push({ trackIndex: trackIdx, trackName: trackName, start: cutStart, end: cutEnd, error: miss });
             } else {
-              deletedCount++; deletedSeconds += (work[r].end - work[r].start); summary.regionsCut++;
+              deletedCount++; deletedSeconds += (cutEnd - cutStart); summary.regionsCut++;
             }
           } catch (rangeErr) {
             var em = String(rangeErr); summary.errors.push(em);
@@ -1752,6 +2084,7 @@ function runAutoCut(paramsJson) {
       deletedCount: deletedCount,
       deletedSeconds: deletedSeconds,
       silenceMode: silenceMode,
+      cutSiblingAudio: cutSiblingAudio,
       forcedKeepSpaces: (perTrackIndependent || enabled.length > 1),
       trackSummaries: summaries,
       errors: errors,

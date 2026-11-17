@@ -311,7 +311,9 @@
     return new Promise(function (resolve) {
       var child = null, stdout = "", stderr = "", done = false;
       var samples = [], silenceBuf = "", timer = null;
+      var lastPtsTime = null;
       var rmsRe = /(?:lavfi\.astats\.Overall\.)?RMS_level\s*=\s*([-+0-9.]+|nan|-?inf)/gi;
+      var ptsRe = /pts_time:\s*([0-9.]+)/g;
 
       function finish(payload) {
         if (done) return;
@@ -328,13 +330,21 @@
       }
 
       function ingestRms(text) {
-        var m, raw, n;
+        var m, pm, raw, n, pt;
+        ptsRe.lastIndex = 0;
+        while ((pm = ptsRe.exec(text)) !== null) {
+          pt = Number(pm[1]);
+          if (!isNaN(pt) && isFinite(pt) && pt >= 0) lastPtsTime = pt;
+        }
         rmsRe.lastIndex = 0;
         while ((m = rmsRe.exec(text)) !== null) {
           raw = String(m[1]).toLowerCase();
           if (raw === "nan" || raw.indexOf("inf") >= 0) continue;
           n = Number(m[1]);
-          if (!isNaN(n) && isFinite(n) && n >= -85) samples.push(n);
+          if (!isNaN(n) && isFinite(n) && n >= -85) {
+            if (lastPtsTime != null && isFinite(lastPtsTime)) samples.push({ timeSec: lastPtsTime, rmsDb: n });
+            else samples.push(n);
+          }
         }
       }
 
@@ -407,14 +417,36 @@
     return args;
   }
   function parseAstats(output) {
-    var samples = [], re = /(?:lavfi\.astats\.Overall\.)?RMS_level\s*=\s*([-+0-9.]+|nan|-?inf)/gi, m;
-    while ((m = re.exec(String(output || ""))) !== null) {
-      var raw = String(m[1]).toLowerCase();
+    var samples = [], text = String(output || "");
+    var re = /(?:lavfi\.astats\.Overall\.)?RMS_level\s*=\s*([-+0-9.]+|nan|-?inf)/gi, m;
+    var ptsRe = /pts_time:\s*([0-9.]+)/g, pm, lastPts = null, raw, n, pt, slice, localPts;
+    while ((m = re.exec(text)) !== null) {
+      raw = String(m[1]).toLowerCase();
       if (raw === "nan" || raw.indexOf("inf") >= 0) continue;
-      var n = Number(m[1]);
-      if (!isNaN(n) && isFinite(n) && n >= -85) samples.push(n);
+      n = Number(m[1]);
+      if (isNaN(n) || !isFinite(n) || n < -85) continue;
+      slice = text.slice(Math.max(0, m.index - 180), m.index);
+      ptsRe.lastIndex = 0;
+      localPts = null;
+      while ((pm = ptsRe.exec(slice)) !== null) {
+        pt = Number(pm[1]);
+        if (!isNaN(pt) && isFinite(pt) && pt >= 0) localPts = pt;
+      }
+      if (localPts != null) lastPts = localPts;
+      if (lastPts != null && isFinite(lastPts)) samples.push({ timeSec: lastPts, rmsDb: n });
+      else samples.push(n);
     }
     return samples;
+  }
+  function flattenRmsDb(samples) {
+    var out = [], i, s, n;
+    for (i = 0; i < (samples || []).length; i++) {
+      s = samples[i];
+      if (s != null && typeof s === "object") n = Number(s.rmsDb != null ? s.rmsDb : s.db);
+      else n = Number(s);
+      if (!isNaN(n) && isFinite(n)) out.push(n);
+    }
+    return out;
   }
   function percentile(sorted, p) {
     if (!sorted || !sorted.length) return null;
@@ -425,8 +457,9 @@
   }
   function computeAdaptiveThreshold(samples, fallbackDb) {
     var fb = Number(fallbackDb); if (isNaN(fb)) fb = -40;
-    if (!samples || samples.length < 8) return { ok: false, threshold: fb, noiseFloor: null, speechLevel: null };
-    var sorted = samples.slice().sort(function (a, b) { return a - b; });
+    var levels = flattenRmsDb(samples);
+    if (!levels || levels.length < 8) return { ok: false, threshold: fb, noiseFloor: null, speechLevel: null };
+    var sorted = levels.slice().sort(function (a, b) { return a - b; });
     var p20 = percentile(sorted, 20), p80 = percentile(sorted, 80), thresh = Math.min(p20 + 5, p80 - 7);
     if (thresh < -48) thresh = -48; if (thresh > -24) thresh = -24;
     return { ok: true, threshold: Math.round(thresh), noiseFloor: Math.round(p20 * 10) / 10, speechLevel: Math.round(p80 * 10) / 10 };
@@ -467,14 +500,165 @@
     }
     return out;
   }
+  /**
+   * Official Ep: merge silences when intervening talk gap < max(minTimeOfTalk, 0.05).
+   */
   function absorbShortTalk(silenceRanges, talkSec) {
-    if (!silenceRanges.length || talkSec <= 0) return silenceRanges;
+    if (!silenceRanges || !silenceRanges.length) return silenceRanges || [];
+    var minTalk = Math.max(Number(talkSec) || 0, 0.05); // Ep hard floor
     var silences = mergeRanges(silenceRanges), absorbed = silences.slice(), i;
     for (i = 0; i < silences.length - 1; i++) {
       var g0 = silences[i].end, g1 = silences[i + 1].start;
-      if (g1 - g0 > 0 && g1 - g0 < talkSec) absorbed.push({ start: g0, end: g1 });
+      if (g1 - g0 > 0 && g1 - g0 < minTalk) absorbed.push({ start: g0, end: g1 });
     }
     return mergeRanges(absorbed);
+  }
+  /**
+   * Official El: keep silence if (end-start) >= max(minTimeOfSilence, 0.05).
+   */
+  function filterMinSilence(ranges, minSilenceSec) {
+    var floor = Math.max(Number(minSilenceSec) || 0, 0.05);
+    var out = [], i, s, e;
+    for (i = 0; i < (ranges || []).length; i++) {
+      s = Number(ranges[i].start); e = Number(ranges[i].end);
+      if (!isNaN(s) && !isNaN(e) && isFinite(s) && isFinite(e) && (e - s) >= floor) {
+        out.push({ start: s, end: e });
+      }
+    }
+    return out;
+  }
+  /**
+   * Normalize astats RMS into {timeSec,rmsDb}[]. Untimed samples get Official-like 50 Hz spacing (dt=0.02).
+   */
+  function normalizeRmsSeries(rmsSamples) {
+    var out = [], i, s, t, db, needTimes = false;
+    for (i = 0; i < (rmsSamples || []).length; i++) {
+      s = rmsSamples[i];
+      if (s != null && typeof s === "object") {
+        t = Number(s.timeSec != null ? s.timeSec : s.t);
+        db = Number(s.rmsDb != null ? s.rmsDb : s.db);
+        if (!isNaN(db) && isFinite(db)) {
+          if (isNaN(t) || !isFinite(t)) { t = NaN; needTimes = true; }
+          out.push({ timeSec: t, rmsDb: db });
+        }
+      } else {
+        db = Number(s);
+        if (!isNaN(db) && isFinite(db)) {
+          out.push({ timeSec: NaN, rmsDb: db });
+          needTimes = true;
+        }
+      }
+    }
+    if (!out.length) return [];
+    if (needTimes) {
+      var dt = 0.02; // Official DBXValuesPerSecond=50
+      for (i = 0; i < out.length; i++) {
+        if (isNaN(out[i].timeSec) || !isFinite(out[i].timeSec)) out[i].timeSec = i * dt;
+      }
+    }
+    out.sort(function (a, b) { return a.timeSec - b.timeSec; });
+    return out;
+  }
+  /**
+   * Official Ex analogue: nudge silencedetect edges to neighboring RMS speech↔silence crossings.
+   * Falls back to original [start,end] when series empty / threshold non-finite.
+   */
+  function refineSilenceEdgesWithRms(intervals, rmsSamples, thresholdDb) {
+    var out = [], i, start, end;
+    if (!intervals || !intervals.length) return [];
+    var series = normalizeRmsSeries(rmsSamples);
+    var thresh = Number(thresholdDb);
+    function copyOriginal() {
+      var copied = [], j, a, b;
+      for (j = 0; j < intervals.length; j++) {
+        a = Number(intervals[j].start); b = Number(intervals[j].end);
+        if (!isNaN(a) && !isNaN(b) && isFinite(a) && isFinite(b) && b > a) copied.push({ start: a, end: b });
+      }
+      return copied;
+    }
+    if (!series.length || !isFinite(thresh)) return copyOriginal();
+
+    function findIndexAtOrAfter(t) {
+      var lo = 0, hi = series.length - 1, mid, ans = series.length;
+      while (lo <= hi) {
+        mid = (lo + hi) >> 1;
+        if (series[mid].timeSec >= t) { ans = mid; hi = mid - 1; }
+        else lo = mid + 1;
+      }
+      return ans;
+    }
+    function crossingTime(i0, speechToSilence) {
+      var a = series[i0], b = series[i0 + 1];
+      if (!a || !b) return null;
+      var d0 = a.rmsDb, d1 = b.rmsDb, den, frac;
+      if (speechToSilence) {
+        if (!(d0 >= thresh && d1 < thresh)) return null;
+      } else {
+        if (!(d0 < thresh && d1 >= thresh)) return null;
+      }
+      den = d0 - d1;
+      frac = Math.abs(den) < 1e-9 ? 0 : (d0 - thresh) / den;
+      if (frac < 0) frac = 0;
+      if (frac > 1) frac = 1;
+      return a.timeSec + frac * (b.timeSec - a.timeSec);
+    }
+    function refineEdge(tEdge, wantSpeechToSilence) {
+      var win = 0.25, i0 = findIndexAtOrAfter(tEdge - win), i1 = findIndexAtOrAfter(tEdge + win);
+      if (i1 >= series.length) i1 = series.length - 1;
+      if (i0 >= series.length) i0 = Math.max(0, series.length - 2);
+      var best = null, bestDist = Infinity, k, cross, dist;
+      for (k = Math.max(0, i0 - 1); k < i1; k++) {
+        cross = crossingTime(k, wantSpeechToSilence);
+        if (cross == null || !isFinite(cross)) continue;
+        dist = Math.abs(cross - tEdge);
+        if (dist < bestDist) { bestDist = dist; best = cross; }
+      }
+      return best != null ? best : tEdge;
+    }
+
+    for (i = 0; i < intervals.length; i++) {
+      start = Number(intervals[i].start);
+      end = Number(intervals[i].end);
+      if (isNaN(start) || isNaN(end) || !isFinite(start) || !isFinite(end) || !(end > start)) continue;
+      var ns = refineEdge(start, true);
+      var ne = refineEdge(end, false);
+      if (!(ne > ns)) { ns = start; ne = end; }
+      out.push({ start: ns, end: ne });
+    }
+    return out.length ? out : copyOriginal();
+  }
+  /**
+   * Official Eq: when enabled, cluster silences whose starts are within minTimeBetweenCuts
+   * and keep the longest silence in each cluster.
+   */
+  function applyMinTimeBetweenCuts(ranges, opts) {
+    if (!opts || !opts.enabled) return ranges || [];
+    var minSec = Number(opts.value);
+    if (!(minSec > 0) || !ranges || !ranges.length) return ranges || [];
+    var sorted = mergeRanges(ranges), out = [], i = 0, j, k, cluster, best, bestDur, dur;
+    while (i < sorted.length) {
+      cluster = [sorted[i]];
+      j = i + 1;
+      while (j < sorted.length && (sorted[j].start - cluster[cluster.length - 1].start) < minSec) {
+        cluster.push(sorted[j]);
+        j++;
+      }
+      best = cluster[0];
+      bestDur = best.end - best.start;
+      for (k = 1; k < cluster.length; k++) {
+        dur = cluster[k].end - cluster[k].start;
+        if (dur > bestDur) { best = cluster[k]; bestDur = dur; }
+      }
+      out.push({ start: best.start, end: best.end });
+      i = j;
+    }
+    return out;
+  }
+  function readMinTimeBetweenCuts() {
+    var enEl = document.getElementById("minTimeBetweenCutsEnabled");
+    var enabled = enEl ? !!enEl.checked : false;
+    var valueSec = Math.max(0, numInput("minTimeBetweenCutsMs", 1000) / 1000);
+    return { enabled: enabled, value: valueSec };
   }
   function linkedGroup(clip) {
     var parts = [], i, v = (clip && clip.linkedVideoTracks) || [], a = (clip && clip.linkedAudioTracks) || [];
@@ -974,12 +1158,118 @@
     }
     return parseSilence(out);
   }
+  /**
+   * Premiere unset In/Out sentinel is ~-400000. Treat as 0 for exportStartSec / scopeIn base.
+   */
+  function sanitizeSeqTimeSec(sec) {
+    var n = Number(sec);
+    if (!Number.isFinite(n) || n < 0 || n <= -399999) return 0;
+    return n;
+  }
+  function mapExportSilenceToTimeline(sourceRanges, exportStartSec) {
+    var mapped = [], off = Math.max(0, Number(exportStartSec) || 0), i;
+    if (!Number.isFinite(off) || off < 0 || off <= -399999) off = 0;
+    off = Math.max(0, off);
+    for (i = 0; i < (sourceRanges || []).length; i++) {
+      var s = off + Number(sourceRanges[i].start), e = off + Number(sourceRanges[i].end);
+      if (!isNaN(s) && !isNaN(e) && e > s && s >= 0) mapped.push({ start: s, end: e });
+    }
+    return mapped;
+  }
+  function makeSoloWavPath(trackIndex) {
+    var nr = nodeRequire();
+    if (!nr) return "";
+    try {
+      var path = nr("path"), os = nr("os");
+      return path.join(os.tmpdir(), "mazari_solo_A" + (Number(trackIndex) + 1) + "_" + Date.now() + ".wav");
+    } catch (e) { return ""; }
+  }
+  function cleanupTempFiles(paths) {
+    var nr = nodeRequire();
+    if (!nr || !paths || !paths.length) return;
+    var fs;
+    try { fs = nr("fs"); } catch (e) { return; }
+    var i;
+    for (i = 0; i < paths.length; i++) {
+      try { if (paths[i] && fs.existsSync(paths[i])) fs.unlinkSync(paths[i]); } catch (e2) {}
+    }
+  }
+  function wavFileUsable(wavPath) {
+    var nr = nodeRequire();
+    if (!nr || !wavPath) return false;
+    try {
+      var fs = nr("fs"), st = fs.statSync(wavPath);
+      return !!(st && st.isFile() && st.size >= 44);
+    } catch (e) { return false; }
+  }
+  /**
+   * Primary timeline-truth path: solo-mute + exportAsMediaDirect mono 16k WAV.
+   * Returns { ok, path, inSec, message }. Never throws.
+   */
+  async function tryRenderSoloTrackWav(trackIndex, inSec, outSec) {
+    var wavPath = makeSoloWavPath(trackIndex);
+    if (!wavPath) return { ok: false, path: "", inSec: 0, message: "tmpdir unavailable" };
+    var inArg = (inSec === null || inSec === undefined || isNaN(Number(inSec))) ? "null" : String(Number(inSec));
+    var outArg = (outSec === null || outSec === undefined || isNaN(Number(outSec))) ? "null" : String(Number(outSec));
+    var expr = 'renderSoloTrackWav(' + Number(trackIndex) + ',"' + esc(wavPath.replace(/\\/g, "/")) + '",' + inArg + "," + outArg + ")";
+    try {
+      var raw = parseHost(await evalHost(expr, 600000));
+      if (raw.timeout) return { ok: false, path: wavPath, inSec: Number(inSec) || 0, message: raw.message || "render timeout" };
+      if (!raw.ok) return { ok: false, path: wavPath, inSec: Number(inSec) || 0, message: raw.message || "render failed" };
+      if (!wavFileUsable(wavPath)) {
+        return { ok: false, path: wavPath, inSec: Number(inSec) || 0, message: "exported WAV missing or empty" };
+      }
+      var scopedIn = raw.data && raw.data.inSec != null ? Number(raw.data.inSec) : (Number(inSec) || 0);
+      if (isNaN(scopedIn)) scopedIn = 0;
+      return { ok: true, path: wavPath, inSec: scopedIn, message: raw.message || "ok", bytes: raw.data && raw.data.bytes };
+    } catch (e) {
+      return { ok: false, path: wavPath, inSec: Number(inSec) || 0, message: String(e && e.message ? e.message : e) };
+    }
+  }
+  async function analyzeTrackPasses(label, mediaPath, streamIndex, clip, timelineTruth, exportStartSec, ui, minSilenceSec, talkSec, ji, durSec, makeTrackPassProgress, minTimeBetweenCuts) {
+    var p20 = null, p80 = null, thresh, sourceRanges, mapped, rmsSamples = [];
+    if (ui.mode === "manual") {
+      thresh = ui.manualDb; if (isNaN(thresh)) thresh = -40;
+      log(label + " Manual threshold=" + thresh + "dB (skip Pass A; Ex falls back without RMS)");
+    } else {
+      log(label + " Pass A (astats) start…");
+      rmsSamples = await runAstats(mediaPath, streamIndex, makeTrackPassProgress(ji, "Analyzing " + label + " Pass A (astats)...", 0, durSec));
+      var adapted = computeAdaptiveThreshold(rmsSamples, -40);
+      thresh = adapted.threshold; p20 = adapted.noiseFloor; p80 = adapted.speechLevel;
+      log(label + " Pass A (astats) done · P20=" + (p20 == null ? "n/a" : p20) +
+        " P80=" + (p80 == null ? "n/a" : p80) + " thresh=" + thresh + "dB");
+      await yieldUi(20);
+    }
+    log(label + " Pass B (silencedetect) start @ " + thresh + "dB…");
+    sourceRanges = await runSilenceDetect(
+      mediaPath,
+      streamIndex,
+      thresh,
+      minSilenceSec,
+      makeTrackPassProgress(ji, "Analyzing " + label + " Pass B (silence)...", 1, durSec)
+    );
+    // Official Ex → map → Ek(El → Ep → El → Eq)
+    sourceRanges = refineSilenceEdgesWithRms(sourceRanges, rmsSamples, thresh);
+    if (timelineTruth) {
+      mapped = mapExportSilenceToTimeline(sourceRanges, exportStartSec);
+    } else {
+      mapped = mapClipSilenceToTimeline(clip, sourceRanges);
+    }
+    mapped = filterMinSilence(mapped, minSilenceSec);           // El
+    mapped = absorbShortTalk(mapped, talkSec);                  // Ep (floor 0.05)
+    mapped = filterMinSilence(mapped, minSilenceSec);           // El again
+    mapped = applyMinTimeBetweenCuts(mapped, minTimeBetweenCuts); // Eq optional
+    mapped = mergeRanges(mapped);
+    return { mapped: mapped, thresh: thresh, p20: p20, p80: p80 };
+  }
   async function analyze() {
     if (!sequenceCache) throw new Error("Refresh sequence first.");
     var minSilenceSec = Math.max(0.05, numInput("minSilenceMs", 350) / 1000);
     var talkSec = Math.max(0, numInput("minTalkMs", 200) / 1000);
+    var minTimeBetweenCuts = readMinTimeBetweenCuts();
     var tracks = sequenceCache.audioTracks || [], clips = sequenceCache.audioClips || [], ti;
     var jobs = [], path, ji, totalRanges = 0;
+    var tempWavs = [];
     perTrackRanges = {};
     setProgress(5, "Starting audio analysis...", "active");
     for (ti = 0; ti < tracks.length; ti++) {
@@ -994,6 +1284,14 @@
     if (!jobs.length) {
       setProgress(100, "Analysis complete · 0 silence ranges", "done");
       return perTrackRanges;
+    }
+    // Unset Premiere In/Out (~-400000) must not scope solo export or shift timeline-truth offsets
+    var scopeInVal = sanitizeSeqTimeSec(sequenceCache.inPointSeconds);
+    var seqOutRaw = Number(sequenceCache.outPointSeconds);
+    var scopeIn = null, scopeOut = null;
+    if (Number.isFinite(seqOutRaw) && seqOutRaw > scopeInVal && seqOutRaw < 399999) {
+      scopeIn = scopeInVal;
+      scopeOut = seqOutRaw;
     }
     var totalJobs = jobs.length || 1;
     function trackSpan(jobIndex) {
@@ -1019,80 +1317,92 @@
         setProgress(pct, labelText, "active");
       };
     }
-    for (ji = 0; ji < jobs.length; ji++) {
-      var job = jobs[ji];
-      idx = job.idx; ui = job.ui; clip = job.clip; label = job.label;
-      var streamIndex = Number(ui.streamIndex);
-      if (isNaN(streamIndex) || streamIndex < 0) streamIndex = Number(clip.sourceAudioStreamIndex);
-      if (isNaN(streamIndex) || streamIndex < 0) streamIndex = 0;
-      applyStreamToClips(idx, streamIndex);
-      var sc = streamCountForPath(clip.mediaPath);
-      var durSec = clipAnalyzeDurationSec(clip);
-      var span0 = trackSpan(ji);
-      setProgress(Math.floor(span0.start), "Analyzing " + label + " (" + (ji + 1) + "/" + totalJobs + ")...", "active");
-      log("Queued " + label + " -> 0:a:" + streamIndex +
-        (sc ? " (of " + sc + " streams)" : "") + " · " + clip.mediaPath);
-      await yieldUi(20);
-      var p20 = null, p80 = null, thresh;
-      if (ui.mode === "manual") {
-        thresh = ui.manualDb; if (isNaN(thresh)) thresh = -40;
-        log(label + " Manual threshold=" + thresh + "dB (skip Pass A)");
-        setProgress(Math.floor(span0.start + (span0.end - span0.start) * 0.5), "Analyzing " + label + " (Pass B)...", "active");
-      } else {
-        log(label + " Pass A (astats) start…");
-        var adapted = computeAdaptiveThreshold(
-          await runAstats(
-            clip.mediaPath,
-            streamIndex,
-            makeTrackPassProgress(ji, "Analyzing " + label + " Pass A (astats)...", 0, durSec)
-          ),
-          -40
+    try {
+      await loadHost();
+      for (ji = 0; ji < jobs.length; ji++) {
+        var job = jobs[ji];
+        idx = job.idx; ui = job.ui; clip = job.clip; label = job.label;
+        var streamIndex = Number(ui.streamIndex);
+        if (isNaN(streamIndex) || streamIndex < 0) streamIndex = Number(clip.sourceAudioStreamIndex);
+        if (isNaN(streamIndex) || streamIndex < 0) streamIndex = 0;
+        applyStreamToClips(idx, streamIndex);
+        var sc = streamCountForPath(clip.mediaPath);
+        var durSec = clipAnalyzeDurationSec(clip);
+        if (scopeIn !== null && scopeOut !== null) durSec = Math.max(0.01, scopeOut - scopeIn);
+        var span0 = trackSpan(ji);
+        setProgress(Math.floor(span0.start), "Analyzing " + label + " (" + (ji + 1) + "/" + totalJobs + ")...", "active");
+        log("Queued " + label + " · preferring timeline-truth solo WAV, fallback 0:a:" + streamIndex +
+          (sc ? " (of " + sc + " streams)" : "") + " · " + clip.mediaPath);
+        await yieldUi(20);
+
+        var analyzePath = clip.mediaPath;
+        var analyzeStream = streamIndex;
+        var timelineTruth = false;
+        var exportStartSec = 0;
+        setProgress(Math.floor(span0.start), "Rendering solo WAV for " + label + "...", "active");
+        var solo = await tryRenderSoloTrackWav(idx, scopeIn, scopeOut);
+        if (solo.path) tempWavs.push(solo.path);
+        if (solo.ok) {
+          analyzePath = solo.path;
+          analyzeStream = 0;
+          timelineTruth = true;
+          exportStartSec = sanitizeSeqTimeSec(solo.inSec);
+          log(label + " timeline-truth solo WAV OK · " + solo.path +
+            (solo.bytes != null ? (" · " + solo.bytes + " bytes") : "") +
+            " · exportStartSec=" + exportStartSec);
+        } else {
+          log(label + " solo WAV unavailable → fallback -map 0:a:" + streamIndex + " (" + (solo.message || "fail") + ")");
+        }
+        await yieldUi(20);
+
+        var passResult = null;
+        try {
+          passResult = await analyzeTrackPasses(
+            label, analyzePath, analyzeStream, clip, timelineTruth, exportStartSec,
+            ui, minSilenceSec, talkSec, ji, durSec, makeTrackPassProgress, minTimeBetweenCuts
+          );
+        } catch (analErr) {
+          if (timelineTruth) {
+            log(label + " timeline-truth FFmpeg failed → fallback -map 0:a:" + streamIndex + " (" +
+              String(analErr && analErr.message ? analErr.message : analErr) + ")");
+            timelineTruth = false;
+            analyzePath = clip.mediaPath;
+            analyzeStream = streamIndex;
+            exportStartSec = 0;
+            passResult = await analyzeTrackPasses(
+              label, analyzePath, analyzeStream, clip, false, 0,
+              ui, minSilenceSec, talkSec, ji, clipAnalyzeDurationSec(clip), makeTrackPassProgress, minTimeBetweenCuts
+            );
+          } else {
+            throw analErr;
+          }
+        }
+        var mapped = passResult.mapped;
+        perTrackRanges[String(idx)] = mapped;
+        setCount(idx, mapped.length);
+        totalRanges += mapped.length;
+        setProgress(
+          Math.floor(span0.end > 90 ? 90 : span0.end),
+          "Analyzed " + (ji + 1) + "/" + totalJobs + " tracks · " + label,
+          "active"
         );
-        thresh = adapted.threshold; p20 = adapted.noiseFloor; p80 = adapted.speechLevel;
-        log(label + " Pass A (astats) done · P20=" + (p20 == null ? "n/a" : p20) +
-          " P80=" + (p80 == null ? "n/a" : p80) + " thresh=" + thresh + "dB");
+        log(label + " Pass B (silencedetect) done · silences=" + mapped.length +
+          " · mode=" + (timelineTruth ? "timeline-truth" : "source-map"));
+        var sample = mapped.slice(0, 3).map(function (r) {
+          return "[" + r.start.toFixed(3) + ", " + r.end.toFixed(3) + "]";
+        }).join(", ");
+        log(label + " stream=" + analyzeStream +
+          " inPoint=" + Number(clip.inPointSeconds || 0).toFixed(3) +
+          " P20=" + (passResult.p20 == null ? "n/a" : passResult.p20) +
+          " P80=" + (passResult.p80 == null ? "n/a" : passResult.p80) +
+          " thresh=" + passResult.thresh + "dB sample=" + (sample || "(none)"));
         await yieldUi(20);
       }
-      log(label + " Pass B (silencedetect) start @ " + thresh + "dB…");
-      var mapped = absorbShortTalk(
-        mapClipSilenceToTimeline(
-          clip,
-          await runSilenceDetect(
-            clip.mediaPath,
-            streamIndex,
-            thresh,
-            minSilenceSec,
-            makeTrackPassProgress(
-              ji,
-              "Analyzing " + label + " Pass B (silence)...",
-              1,
-              durSec
-            )
-          )
-        ),
-        talkSec
-      );
-      mapped = mergeRanges(mapped);
-      perTrackRanges[String(idx)] = mapped;
-      setCount(idx, mapped.length);
-      totalRanges += mapped.length;
-      setProgress(
-        Math.floor(span0.end > 90 ? 90 : span0.end),
-        "Analyzed " + (ji + 1) + "/" + totalJobs + " tracks · " + label,
-        "active"
-      );
-      log(label + " Pass B (silencedetect) done · silences=" + mapped.length);
-      var sample = mapped.slice(0, 3).map(function (r) {
-        return "[" + r.start.toFixed(3) + ", " + r.end.toFixed(3) + "]";
-      }).join(", ");
-      log(label + " stream=" + streamIndex +
-        " inPoint=" + Number(clip.inPointSeconds || 0).toFixed(3) +
-        " P20=" + (p20 == null ? "n/a" : p20) + " P80=" + (p80 == null ? "n/a" : p80) +
-        " thresh=" + thresh + "dB sample=" + (sample || "(none)"));
-      await yieldUi(20);
+      setProgress(100, "Analysis complete · " + totalRanges + " silence ranges", "done");
+      return perTrackRanges;
+    } finally {
+      cleanupTempFiles(tempWavs);
     }
-    setProgress(100, "Analysis complete · " + totalRanges + " silence ranges", "done");
-    return perTrackRanges;
   }
   async function refreshSequence(opts) {
     opts = opts || {};
@@ -1221,7 +1531,9 @@
         silenceMode: "keepSpaces",
         perTrackIndependent: enabled.length > 1,
         cutLinkedItems: true,
-        clearInOut: true
+        clearInOut: true,
+        // Official Stage-4 1:1 default: linked V+A only (no sibling-A media-overlap)
+        cutSiblingAudio: false
       };
       var raw = await evalHost('runAutoCut("' + esc(JSON.stringify(params)) + '")', TIMEOUT_HEAVY_MS);
       var result = parseHost(raw);

@@ -46,6 +46,13 @@
       <label>Margin After (ms)
         <input id="marginAfterMs" type="number" min="0" step="10" value="80" />
       </label>
+      <label title="Official Eq: cluster dense cuts; keep longest silence">Min Time Between Cuts
+        <span style="display:inline-flex;gap:6px;align-items:center;">
+          <input id="minTimeBetweenCutsEnabled" type="checkbox" />
+          <input id="minTimeBetweenCutsMs" type="number" min="0" step="50" value="1000" style="width:5.5em;" />
+          <span class="muted">ms</span>
+        </span>
+      </label>
     </div>
 
     <div id="seqMeta" class="seq-meta muted">No sequence loaded.</div>
