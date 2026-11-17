@@ -982,112 +982,133 @@ function mazTrackSetMute(track, muted) {
   return false;
 }
 /**
- * Official Stage-2 EPR constants (1VWC / 4VWC, 16 kHz mono, audio-only).
- * Same ExporterClassID/FileType as AutoCut Dbx Renderer preset — used for solo mix export.
+ * Native Premiere Waveform Audio exporter FourCCs (NOT Dbx 1VWC/4VWC):
+ * ExporterClassID 1061109567 = '????', ExporterFileType 1463899717 = 'WAVE'.
+ * Dbx temp .epr was rejected by exportAsMediaDirect (ok=true, bytes=0).
  */
-function mazSoloWavEprXml() {
-  return '<?xml version="1.0" encoding="UTF-8"?>\n' +
-    '<PremiereData Version="3">\n' +
-    '\t<ExporterClassID>1129797169</ExporterClassID>\n' +
-    '\t<ExporterFileType>1129797236</ExporterFileType>\n' +
-    '\t<PresetName>Mazari Solo Wav 16k Mono</PresetName>\n' +
-    '\t<PresetComments></PresetComments>\n' +
-    '\t<PresetUserComments></PresetUserComments>\n' +
-    '\t<PresetCreatorApp>Premiere Pro</PresetCreatorApp>\n' +
-    '\t<ExporterName></ExporterName>\n' +
-    '\t<ExportParamContainer ObjectRef="1" />\n' +
-    '\t<PresetID>a52829f9-b263-4d5b-b105-4b70e5c84131</PresetID>\n' +
-    '\t<DoAudio>true</DoAudio>\n' +
-    '\t<DoVideo>false</DoVideo>\n' +
-    '\t<FolderDisplayPath></FolderDisplayPath>\n' +
-    '\t<StandardFilters Version="1">\n' +
-    '\t\t<CropType>0</CropType>\n' +
-    '\t\t<UseFrameBlending>false</UseFrameBlending>\n' +
-    '\t\t<CustomStartTime>-101606400000000000</CustomStartTime>\n' +
-    '\t\t<TimeInterpolationType>0</TimeInterpolationType>\n' +
-    '\t</StandardFilters>\n' +
-    '\t<ExportXMPOptionKey>10</ExportXMPOptionKey>\n' +
-    '\t<IngestCopyVerificationType>-1</IngestCopyVerificationType>\n' +
-    '\t<DoEffects>true</DoEffects>\n' +
-    '\t<DoCaptions>true</DoCaptions>\n' +
-    '\t<DoMetadata>true</DoMetadata>\n' +
-    '\t<ExporterParamContainer ObjectID="1" ClassID="5c20a4a5-5e7c-4032-85b8-26ad4531fe7b" Version="1">\n' +
-    '\t\t<ParamContainerItems Version="1">\n' +
-    '\t\t\t<ParamContainerItem Index="0" ObjectRef="2" />\n' +
-    '\t\t</ParamContainerItems>\n' +
-    '\t\t<ContainedParamsVersion>1</ContainedParamsVersion>\n' +
-    '\t</ExporterParamContainer>\n' +
-    '\t<ExporterParam ObjectID="2" ClassID="9f049ab7-d48f-43e9-a8ca-4d7f21233625" Version="1">\n' +
-    '\t\t<ParamType>10</ParamType>\n' +
-    '\t\t<ParamOrdinalValue>0</ParamOrdinalValue>\n' +
-    '\t\t<ParamIdentifier>0</ParamIdentifier>\n' +
-    '\t\t<ParamName></ParamName>\n' +
-    '\t\t<ExporterChildParams ObjectRef="3" />\n' +
-    '\t</ExporterParam>\n' +
-    '\t<ExporterParamContainer ObjectID="3" ClassID="5c20a4a5-5e7c-4032-85b8-26ad4531fe7b" Version="1">\n' +
-    '\t\t<ParamContainerItems Version="1">\n' +
-    '\t\t\t<ParamContainerItem Index="0" ObjectRef="4" />\n' +
-    '\t\t</ParamContainerItems>\n' +
-    '\t\t<ContainedParamsVersion>1</ContainedParamsVersion>\n' +
-    '\t</ExporterParamContainer>\n' +
-    '\t<ExporterParam ObjectID="4" ClassID="9f049ab7-d48f-43e9-a8ca-4d7f21233625" Version="1">\n' +
-    '\t\t<ParamType>8</ParamType>\n' +
-    '\t\t<ParamOrdinalValue>0</ParamOrdinalValue>\n' +
-    '\t\t<ParamIdentifier>ADBEAudioTabGroup</ParamIdentifier>\n' +
-    '\t\t<ExporterChildParams ObjectRef="5" />\n' +
-    '\t</ExporterParam>\n' +
-    '\t<ExporterParamContainer ObjectID="5" ClassID="5c20a4a5-5e7c-4032-85b8-26ad4531fe7b" Version="1">\n' +
-    '\t\t<ParamContainerItems Version="1">\n' +
-    '\t\t\t<ParamContainerItem Index="0" ObjectRef="6" />\n' +
-    '\t\t</ParamContainerItems>\n' +
-    '\t\t<ContainedParamsVersion>1</ContainedParamsVersion>\n' +
-    '\t</ExporterParamContainer>\n' +
-    '\t<ExporterParam ObjectID="6" ClassID="9f049ab7-d48f-43e9-a8ca-4d7f21233625" Version="1">\n' +
-    '\t\t<ParamType>8</ParamType>\n' +
-    '\t\t<ParamOrdinalValue>0</ParamOrdinalValue>\n' +
-    '\t\t<ParamIdentifier>ADBEBasicAudioGroup</ParamIdentifier>\n' +
-    '\t\t<ExporterChildParams ObjectRef="7" />\n' +
-    '\t</ExporterParam>\n' +
-    '\t<ExporterParamContainer ObjectID="7" ClassID="5c20a4a5-5e7c-4032-85b8-26ad4531fe7b" Version="1">\n' +
-    '\t\t<ParamContainerItems Version="1">\n' +
-    '\t\t\t<ParamContainerItem Index="0" ObjectRef="8" />\n' +
-    '\t\t\t<ParamContainerItem Index="1" ObjectRef="9" />\n' +
-    '\t\t\t<ParamContainerItem Index="2" ObjectRef="10" />\n' +
-    '\t\t</ParamContainerItems>\n' +
-    '\t\t<ContainedParamsVersion>1</ContainedParamsVersion>\n' +
-    '\t</ExporterParamContainer>\n' +
-    '\t<ExporterParam ObjectID="8" ClassID="018cf63d-c58d-4d39-97df-36b6b2d6ef88" Version="1">\n' +
-    '\t\t<ParamType>3</ParamType>\n' +
-    '\t\t<ParamValue>16000.</ParamValue>\n' +
-    '\t\t<ParamOrdinalValue>0</ParamOrdinalValue>\n' +
-    '\t\t<ParamIdentifier>ADBEAudioRatePerSecond</ParamIdentifier>\n' +
-    '\t</ExporterParam>\n' +
-    '\t<ExporterParam ObjectID="9" ClassID="9f049ab7-d48f-43e9-a8ca-4d7f21233625" Version="1">\n' +
-    '\t\t<ParamType>2</ParamType>\n' +
-    '\t\t<ParamValue>1</ParamValue>\n' +
-    '\t\t<ParamOrdinalValue>1</ParamOrdinalValue>\n' +
-    '\t\t<ParamIsHidden>true</ParamIsHidden>\n' +
-    '\t\t<ParamIdentifier>ADBEAudioNumChannels</ParamIdentifier>\n' +
-    '\t</ExporterParam>\n' +
-    '\t<ExporterParam ObjectID="10" ClassID="018cf63d-c58d-4d39-97df-36b6b2d6ef88" Version="1">\n' +
-    '\t\t<ParamType>3</ParamType>\n' +
-    '\t\t<ParamValue>50.</ParamValue>\n' +
-    '\t\t<ParamOrdinalValue>2</ParamOrdinalValue>\n' +
-    '\t\t<ParamMinValue>0.100000000000000005551115</ParamMinValue>\n' +
-    '\t\t<ParamMaxValue>1000.</ParamMaxValue>\n' +
-    '\t\t<ParamFlags>1</ParamFlags>\n' +
-    '\t\t<ParamIsSlider>true</ParamIsSlider>\n' +
-    '\t\t<ParamIdentifier>DBXValuesPerSecond</ParamIdentifier>\n' +
-    '\t</ExporterParam>\n' +
-    '</PremiereData>\n';
+function mazEprFileUsable(f) {
+  try {
+    if (!f || !f.exists) return false;
+    var n = Number(f.length);
+    return !isNaN(n) && n > 200;
+  } catch (e) { return false; }
 }
-function mazWriteTempEpr() {
-  var folder = Folder.temp;
-  var eprFile = new File(folder.fsName + "/mazari_solo_" + (new Date().getTime()) + ".epr");
-  eprFile.encoding = "UTF-8";
-  if (!eprFile.open("w")) throw new Error("Cannot write temp EPR: " + eprFile.fsName);
-  try { eprFile.write(mazSoloWavEprXml()); } finally { try { eprFile.close(); } catch (cErr) {} }
-  return eprFile;
+function mazEprNameScore(name) {
+  var n = String(name || "").toLowerCase();
+  var score = 0;
+  if (n.indexOf("waveform") >= 0) score += 40;
+  if (n.indexOf("wav") >= 0) score += 20;
+  if (n.indexOf("16khz") >= 0 || n.indexOf("16 khz") >= 0 || n.indexOf("16000") >= 0) score += 30;
+  if (n.indexOf("48khz") >= 0 || n.indexOf("48 khz") >= 0) score += 15;
+  if (n.indexOf("16-bit") >= 0 || n.indexOf("16bit") >= 0 || n.indexOf("16 bit") >= 0) score += 10;
+  if (n.indexOf("mono") >= 0) score += 12;
+  if (n.indexOf("audio") >= 0) score += 5;
+  return score;
+}
+function mazCollectEprMatches(folder, depth, out) {
+  if (!folder || depth > 6) return;
+  var items = null, i, it, name;
+  try { items = folder.getFiles(); } catch (e) { return; }
+  if (!items || !items.length) return;
+  for (i = 0; i < items.length; i++) {
+    it = items[i];
+    if (!it) continue;
+    try {
+      if (it instanceof Folder) {
+        mazCollectEprMatches(it, depth + 1, out);
+        continue;
+      }
+      name = String(it.name || "");
+      if (!/\.epr$/i.test(name)) continue;
+      if (!/(waveform|wav|48khz|16khz|16-bit|wave)/i.test(name)) continue;
+      if (!mazEprFileUsable(it)) continue;
+      out.push({ file: it, score: mazEprNameScore(name), path: String(it.fsName || "") });
+    } catch (e2) {}
+  }
+}
+function mazPushSearchRoot(list, folder) {
+  try {
+    if (folder && (folder instanceof Folder) && folder.exists) list.push(folder);
+  } catch (e) {}
+}
+/**
+ * Locate a native Premiere/AME Waveform Audio .epr (MediaIO systempresets / EncoderPresets).
+ * Cached on $.global.__mazWavEprCache for the ExtendScript session.
+ * @returns {File|null}
+ */
+function mazFindPremiereWavEpr() {
+  try {
+    if (typeof $ !== "undefined" && $ && $.global && $.global.__mazWavEprCache) {
+      var cached = new File(String($.global.__mazWavEprCache));
+      if (mazEprFileUsable(cached)) return cached;
+      try { $.global.__mazWavEprCache = null; } catch (c0) {}
+    }
+  } catch (c1) {}
+
+  var roots = [], matches = [], i, best = null, years = ["2026", "2025", "2024", "2023", "2022"], yi, base;
+  var products = ["Adobe Premiere Pro", "Adobe Media Encoder"];
+
+  // 1) Exact MediaIO WAVE + EncoderPresets folders (fast path)
+  for (yi = 0; yi < years.length; yi++) {
+    for (i = 0; i < products.length; i++) {
+      base = "C:/Program Files/Adobe/" + products[i] + " " + years[yi];
+      try { mazPushSearchRoot(roots, new Folder(base + "/MediaIO/systempresets/3F3F3F3F_57415645")); } catch (e0) {}
+      try { mazPushSearchRoot(roots, new Folder(base + "/MediaIO/systempresets")); } catch (e1) {}
+      try { mazPushSearchRoot(roots, new Folder(base + "/Settings/EncoderPresets")); } catch (e2) {}
+    }
+  }
+
+  // 2) Folder.appPackage / commonFiles / Documents (version-agnostic)
+  try {
+    if (Folder.appPackage && Folder.appPackage.exists) {
+      mazPushSearchRoot(roots, new Folder(Folder.appPackage.fsName + "/MediaIO/systempresets/3F3F3F3F_57415645"));
+      mazPushSearchRoot(roots, new Folder(Folder.appPackage.fsName + "/MediaIO/systempresets"));
+      mazPushSearchRoot(roots, new Folder(Folder.appPackage.fsName + "/Settings/EncoderPresets"));
+    }
+  } catch (e3) {}
+  try {
+    if (Folder.commonFiles && Folder.commonFiles.exists) {
+      mazPushSearchRoot(roots, new Folder(Folder.commonFiles.fsName + "/Adobe"));
+    }
+  } catch (e4) {}
+  try {
+    if (Folder.myDocuments && Folder.myDocuments.exists) {
+      mazPushSearchRoot(roots, new Folder(Folder.myDocuments.fsName + "/Adobe/Adobe Media Encoder"));
+      mazPushSearchRoot(roots, new Folder(Folder.myDocuments.fsName + "/Adobe/Premiere Pro"));
+    }
+  } catch (e5) {}
+
+  for (i = 0; i < roots.length; i++) {
+    try { mazCollectEprMatches(roots[i], 0, matches); } catch (e6) {}
+  }
+
+  // 3) Last resort: shallow scan of Premiere/AME install roots only
+  if (!matches.length) {
+    var installRoots = [];
+    for (yi = 0; yi < years.length; yi++) {
+      for (i = 0; i < products.length; i++) {
+        try { mazPushSearchRoot(installRoots, new Folder("C:/Program Files/Adobe/" + products[i] + " " + years[yi])); } catch (e7) {}
+      }
+    }
+    try { if (Folder.appPackage) mazPushSearchRoot(installRoots, Folder.appPackage); } catch (e8) {}
+    for (i = 0; i < installRoots.length; i++) {
+      try { mazCollectEprMatches(installRoots[i], 0, matches); } catch (e9) {}
+      if (matches.length) break;
+    }
+  }
+
+  for (i = 0; i < matches.length; i++) {
+    if (!best || matches[i].score > best.score) best = matches[i];
+  }
+  if (!best || !best.file) return null;
+  try {
+    if (typeof $ !== "undefined" && $ && $.global) $.global.__mazWavEprCache = String(best.file.fsName);
+  } catch (c2) {}
+  return best.file;
+}
+function mazNormalizeExportPath(p) {
+  var f = new File(String(p || ""));
+  try { return String(f.fsName || p || ""); } catch (e) { return String(p || ""); }
 }
 function mazSetSeqInOutSeconds(seq, inSec, outSec) {
   var a = Number(inSec), b = Number(outSec);
@@ -1122,14 +1143,15 @@ function mazRestoreSeqInOut(seq, origIn, origOut) {
   } catch (e6) {}
 }
 /**
- * Timeline-truth solo WAV export (Official Stage 2 solo rules without requiring Dbx DLL at analyze time:
- * if exporter IDs are unavailable, caller falls back to source -map 0:a:N).
+ * Timeline-truth solo WAV export using a native Premiere Waveform Audio .epr
+ * (Dbx 1VWC/4VWC temp presets return ok=true,bytes=0 on stock Premiere).
  * Snapshots mute + In/Out, mutes all audio except trackIndex, exports via exportAsMediaDirect,
- * always restores mute/InOut and deletes temp .epr in finally.
+ * always restores mute/InOut in finally. Caller falls back to -map 0:a:N on failure / missing EPR.
  */
 function renderSoloTrackWav(trackIndex, outWavPath, inSec, outSec) {
   var seq = null, eprFile = null, muteSnap = [], i, restored = false;
   var origIn = null, origOut = null, scoped = false, exportOk = false, outLen = 0;
+  var outFsPath = "", eprFsPath = "";
   try {
     if (!app || !app.project || !app.project.activeSequence) {
       return mazJson(false, "No active sequence.");
@@ -1139,8 +1161,16 @@ function renderSoloTrackWav(trackIndex, outWavPath, inSec, outSec) {
     if (isNaN(ti) || ti < 0) return mazJson(false, "Invalid trackIndex.");
     var outPath = String(outWavPath || "");
     if (!outPath) return mazJson(false, "outWavPath required.");
+    outFsPath = mazNormalizeExportPath(outPath);
+    if (!outFsPath) return mazJson(false, "outWavPath required.");
     var aCount = mazNumTracks(seq, "audio");
     if (ti >= aCount) return mazJson(false, "trackIndex out of range.");
+
+    eprFile = mazFindPremiereWavEpr();
+    if (!eprFile || !mazEprFileUsable(eprFile)) {
+      throw new Error("No native Premiere Waveform Audio .epr found (MediaIO/systempresets or EncoderPresets)");
+    }
+    eprFsPath = mazNormalizeExportPath(eprFile.fsName);
 
     for (i = 0; i < aCount; i++) {
       try {
@@ -1165,35 +1195,40 @@ function renderSoloTrackWav(trackIndex, outWavPath, inSec, outSec) {
       scoped = mazSetSeqInOutSeconds(seq, inN, outN);
     }
 
-    eprFile = mazWriteTempEpr();
     var workAreaType = scoped ? 1 : 0; // 1 = IN_TO_OUT, 0 = ENTIRE
     if (typeof seq.exportAsMediaDirect !== "function") {
       throw new Error("exportAsMediaDirect unavailable");
     }
-    exportOk = !!seq.exportAsMediaDirect(outPath, eprFile.fsName, workAreaType);
-    var outFile = new File(outPath);
+    // Ensure parent folder exists for the output WAV
+    try {
+      var outParent = (new File(outFsPath)).parent;
+      if (outParent && !outParent.exists) outParent.create();
+    } catch (mkErr) {}
+    exportOk = !!seq.exportAsMediaDirect(outFsPath, eprFsPath, workAreaType);
+    var outFile = new File(outFsPath);
     if (outFile.exists) {
       try { outLen = Number(outFile.length) || 0; } catch (lenErr) { outLen = 0; }
     }
     if (!exportOk || outLen < 44) {
-      throw new Error("exportAsMediaDirect failed or empty WAV (ok=" + exportOk + ", bytes=" + outLen + ")");
+      throw new Error("exportAsMediaDirect failed or empty WAV (ok=" + exportOk + ", bytes=" + outLen + ", epr=" + eprFsPath + ")");
     }
     return mazJson(true, "Solo WAV exported.", {
       trackIndex: ti,
-      outWavPath: outPath,
+      outWavPath: outFsPath,
+      eprPath: eprFsPath,
+      eprName: String(eprFile.name || ""),
       bytes: outLen,
       scoped: scoped,
       inSec: scoped ? inN : null,
       outSec: scoped ? outN : null,
-      exporterClassID: 1129797169,
-      exporterFileType: 1129797236,
-      sampleRate: 16000,
-      channels: 1
+      exporterClassID: 1061109567,
+      exporterFileType: 1463899717
     });
   } catch (e) {
     return mazJson(false, "renderSoloTrackWav failed: " + String(e), {
       trackIndex: Number(trackIndex),
       outWavPath: String(outWavPath || ""),
+      eprPath: eprFsPath || null,
       error: String(e)
     });
   } finally {
@@ -1208,11 +1243,7 @@ function renderSoloTrackWav(trackIndex, outWavPath, inSec, outSec) {
       }
     } catch (rmAll) {}
     try { if (seq) mazRestoreSeqInOut(seq, origIn, origOut); } catch (rio) {}
-    try {
-      if (eprFile) {
-        try { if (eprFile.exists) eprFile.remove(); } catch (delEpr) {}
-      }
-    } catch (delAll) {}
+    // Never delete installed system/user .epr presets — only path cache is session-scoped.
   }
 }
 function ping() { try { var name = null; try { if (app && app.project && app.project.activeSequence) name = String(app.project.activeSequence.name || ""); } catch (e) {} return mazJson(true, "host ready", { hasApp: typeof app !== "undefined" && !!app, hasProject: !!(app && app.project), activeSequence: name }); } catch (e) { return mazJson(false, "ping failed"); } }
