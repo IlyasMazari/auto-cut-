@@ -1028,11 +1028,79 @@ function mazIsolate(seq, qeSeq, audioIdx, videoIdx) {
   }
   kind("audio", audioIdx || []); kind("video", videoIdx || []);
 }
-function mazPrepareRanges(raw, mb, ma, seqDur, minS) {
-  var prepared = [], i; if (!raw || !raw.length) return prepared;
+/**
+ * Resolve Stage 4/5 margin seconds.
+ * CRITICAL: never fall back to 0.08 on Validate-baked ranges. Doing so re-applies
+ * Margin Before on top of the client bake (e.g. 70ms + 80ms ≈ 150ms ≈ ~4 frames
+ * at 25–30fps) and leaves extra frames before every speech cut.
+ */
+function mazResolveCutMargins(params) {
+  var rangesFromValidate = !!(params && (params.rangesFromValidate || params.marginsAlreadyApplied));
+  var reqB = Number(params && params.marginBeforeSec);
+  var reqA = Number(params && params.marginAfterSec);
+  var liveB = Number(params && params.liveMarginBeforeSec);
+  var liveA = Number(params && params.liveMarginAfterSec);
+  var mb = 0, ma = 0, mode = "identity";
+  if (rangesFromValidate) {
+    mb = 0;
+    ma = 0;
+    mode = "baked-skip";
+  } else if (!isNaN(reqB) || !isNaN(reqA)) {
+    mb = isNaN(reqB) ? 0 : reqB;
+    ma = isNaN(reqA) ? 0 : reqA;
+    if (mb < 0) mb = 0;
+    if (ma < 0) ma = 0;
+    mode = (mb === 0 && ma === 0) ? "identity" : "apply";
+  } else if (!isNaN(liveB) || !isNaN(liveA)) {
+    // Live margins present but apply slots omitted → treat as already baked.
+    mb = 0;
+    ma = 0;
+    mode = "live-present-skip";
+  } else {
+    mb = 0.08;
+    ma = 0.08;
+    mode = "legacy-default";
+  }
+  return {
+    rangesFromValidate: rangesFromValidate,
+    marginBeforeSec: mb,
+    marginAfterSec: ma,
+    requestedBeforeSec: isNaN(reqB) ? null : reqB,
+    requestedAfterSec: isNaN(reqA) ? null : reqA,
+    liveBeforeSec: isNaN(liveB) ? null : liveB,
+    liveAfterSec: isNaN(liveA) ? null : liveA,
+    mode: mode
+  };
+}
+/** Snap seconds to the sequence frame grid (nearest). */
+function mazSnapSecToFrame(sec, fps) {
+  var s = Number(sec), f = Number(fps);
+  if (isNaN(s)) return 0;
+  if (isNaN(f) || f <= 0) return s;
+  return Math.round(s * f) / f;
+}
+/**
+ * Directional frame snap for silence delete windows so keep-padding does not grow:
+ * start → floor (earlier / into silence), end → ceil (later / into silence).
+ */
+function mazSnapSilenceWindow(startSec, endSec, fps) {
+  var f = Number(fps), s = Number(startSec), e = Number(endSec);
+  if (isNaN(s) || isNaN(e)) return { start: startSec, end: endSec };
+  if (isNaN(f) || f <= 0) return { start: s, end: e };
+  var s2 = Math.floor(s * f + 1e-9) / f;
+  var e2 = Math.ceil(e * f - 1e-9) / f;
+  if (e2 > s2) return { start: s2, end: e2 };
+  return { start: mazSnapSecToFrame(s, f), end: mazSnapSecToFrame(e, f) };
+}
+function mazPrepareRanges(raw, mb, ma, seqDur, minS, fps) {
+  var prepared = [], i, snapped; if (!raw || !raw.length) return prepared;
   for (i = 0; i < raw.length; i++) {
     if (!raw[i]) continue; var s = Number(raw[i].start) + ma, e = Number(raw[i].end) - mb;
     if (isNaN(s) || isNaN(e)) continue; if (s < 0) s = 0; if (seqDur > 0 && e > seqDur) e = seqDur;
+    if (!(e > s)) continue;
+    snapped = mazSnapSilenceWindow(s, e, fps);
+    s = snapped.start; e = snapped.end;
+    if (s < 0) s = 0; if (seqDur > 0 && e > seqDur) e = seqDur;
     if (e > s) prepared.push({ start: s, end: e });
   }
   prepared.sort(function (a, b) { return a.start - b.start; });
@@ -1045,8 +1113,10 @@ function mazPrepareRanges(raw, mb, ma, seqDur, minS) {
   out.sort(function (a, b) { return b.start - a.start; }); return out;
 }
 function mazRazorTracks(qeSeq, seconds, fps, audioIdx, videoIdx) {
-  var tc = mazTc(seconds, fps), ticks = String(Math.round(Number(seconds) * MAZ_TICKS));
-  var formats = [tc, ticks, tc.replace(/:/g, ";")], razored = 0, lastErr = null, razoredAudio = [], razoredVideo = [];
+  var snapped = mazSnapSecToFrame(seconds, fps);
+  var tc = mazTc(snapped, fps), ticks = String(Math.round(Number(snapped) * MAZ_TICKS));
+  // Prefer ticks (frame-exact) over timecode to avoid NDF/fpsRounded drift.
+  var formats = [ticks, tc, tc.replace(/:/g, ";")], razored = 0, lastErr = null, razoredAudio = [], razoredVideo = [];
   function razor(kind, index) {
     var idx = Number(index); if (isNaN(idx)) return false;
     var track = mazQe(qeSeq, kind, idx), fi; if (!track || typeof track.razor !== "function") return false;
@@ -2490,19 +2560,11 @@ function runAutoRazor(paramsJson) {
     // Legacy flag: ignored for full post-section loops (safety pass is always cheap now).
     // Kept so older clients still parse; Stage 4 always does a fast safety relink.
     deferClipRelink = !!params.deferClipRelink;
-    var reqMarginBeforeSec = Number(params.marginBeforeSec);
-    var reqMarginAfterSec = Number(params.marginAfterSec);
-    var liveMarginBeforeSec = Number(params.liveMarginBeforeSec);
-    var liveMarginAfterSec = Number(params.liveMarginAfterSec);
-    var marginBeforeSec = reqMarginBeforeSec; if (isNaN(marginBeforeSec)) marginBeforeSec = 0.08;
-    var marginAfterSec = reqMarginAfterSec; if (isNaN(marginAfterSec)) marginAfterSec = 0.08;
     var minSilenceSec = Number(params.minSilenceSec); if (isNaN(minSilenceSec)) minSilenceSec = 0.35;
-    var rangesFromValidate = !!params.rangesFromValidate;
-    // Client already baked live B/A into perTrackRanges — do not re-apply/clamp again.
-    if (rangesFromValidate) {
-      marginBeforeSec = 0;
-      marginAfterSec = 0;
-    }
+    var marginRes4 = mazResolveCutMargins(params);
+    var marginBeforeSec = marginRes4.marginBeforeSec;
+    var marginAfterSec = marginRes4.marginAfterSec;
+    var rangesFromValidate = marginRes4.rangesFromValidate;
     var et = [], ei;
     for (ei = 0; ei < enabled.length; ei++) {
       var en = Number(enabled[ei]);
@@ -2513,16 +2575,18 @@ function runAutoRazor(paramsJson) {
     snap = mazSnapHeaders(seq, qeSeq);
     mazSetLinkedSel(false);
     var fps = mazFps(seq), seqDur = mazSeqDur(seq);
+    var frameDur = (fps > 0) ? (1 / fps) : 0.04;
     var keys = mazResolveCutTrackKeys(perTrack, enabled), summaries = [], errors = [], tk, bi;
     var frozenOut = {};
     var totalBoundaries = 0, cutIndex = 0, lastEmitCut = -999;
     var prepared = [];
     var preparedRangeCount = 0;
     var samplePrepared = "";
+    var sampleDiag4 = "";
     for (tk = 0; tk < keys.length; tk++) {
       var preIdx = keys[tk];
       var preRaw = perTrack[String(preIdx)] || [];
-      var preWork = mazPrepareRanges(preRaw, marginBeforeSec, marginAfterSec, seqDur, minSilenceSec);
+      var preWork = mazPrepareRanges(preRaw, marginBeforeSec, marginAfterSec, seqDur, minSilenceSec, fps);
       // mazPrepareRanges returns descending; rebuild ascending for boundary collect
       preWork.sort(function (a, b) { return a.start - b.start; });
       var bounds = mazCollectBoundaryTimes(preWork, 0.001);
@@ -2533,20 +2597,34 @@ function runAutoRazor(paramsJson) {
         if (preWork.length > 1) {
           samplePrepared += ",[" + Number(preWork[1].start).toFixed(3) + "," + Number(preWork[1].end).toFixed(3) + "]";
         }
+        if (preRaw.length) {
+          var raw0 = preRaw[0], baked0 = preWork[0];
+          var keepBsec = Number(raw0.end) - Number(baked0.end);
+          var keepAsec = Number(baked0.start) - Number(raw0.start);
+          sampleDiag4 = "raw[" + Number(raw0.start).toFixed(4) + "," + Number(raw0.end).toFixed(4) +
+            "]→cut[" + Number(baked0.start).toFixed(4) + "," + Number(baked0.end).toFixed(4) +
+            "] keepBefore=" + keepBsec.toFixed(4) + "s(" + (frameDur > 0 ? (keepBsec / frameDur).toFixed(2) : "?") +
+            "fr) keepAfter=" + keepAsec.toFixed(4) + "s(" + (frameDur > 0 ? (keepAsec / frameDur).toFixed(2) : "?") +
+            "fr) fps=" + Number(fps).toFixed(3) + " mode=" + marginRes4.mode;
+        }
       }
       prepared.push({ trackIdx: preIdx, work: preWork, boundaries: bounds });
     }
     var marginInfo4 = {
       rangesFromValidate: rangesFromValidate,
-      requestedBeforeSec: isNaN(reqMarginBeforeSec) ? null : reqMarginBeforeSec,
-      requestedAfterSec: isNaN(reqMarginAfterSec) ? null : reqMarginAfterSec,
-      liveBeforeSec: isNaN(liveMarginBeforeSec) ? null : liveMarginBeforeSec,
-      liveAfterSec: isNaN(liveMarginAfterSec) ? null : liveMarginAfterSec,
+      requestedBeforeSec: marginRes4.requestedBeforeSec,
+      requestedAfterSec: marginRes4.requestedAfterSec,
+      liveBeforeSec: marginRes4.liveBeforeSec,
+      liveAfterSec: marginRes4.liveAfterSec,
       effectiveBeforeSec: marginBeforeSec,
       effectiveAfterSec: marginAfterSec,
+      marginMode: marginRes4.mode,
       minSilenceSec: minSilenceSec,
       preparedRangeCount: preparedRangeCount,
-      samplePrepared: samplePrepared || "(none)"
+      samplePrepared: samplePrepared || "(none)",
+      sampleDiag: sampleDiag4 || "(none)",
+      fps: fps,
+      frameDurSec: frameDur
     };
     if (totalBoundaries < 1) totalBoundaries = 1;
     // ── Phase A: resolve groups + capture link maps (NO razor yet) ──
@@ -2840,21 +2918,13 @@ function executeAlternatingSectionPlan(paramsJson) {
     if (params.clipLinkMaps && params.clipLinkMaps.length) {
       linkMaps = params.clipLinkMaps;
     }
-    var reqMarginBeforeSec5 = Number(params.marginBeforeSec);
-    var reqMarginAfterSec5 = Number(params.marginAfterSec);
-    var liveMarginBeforeSec5 = Number(params.liveMarginBeforeSec);
-    var liveMarginAfterSec5 = Number(params.liveMarginAfterSec);
-    var marginBeforeSec = reqMarginBeforeSec5; if (isNaN(marginBeforeSec)) marginBeforeSec = 0.08;
-    var marginAfterSec = reqMarginAfterSec5; if (isNaN(marginAfterSec)) marginAfterSec = 0.08;
     var minSilenceSec = Number(params.minSilenceSec); if (isNaN(minSilenceSec)) minSilenceSec = 0.35;
     var minDeleteSec = Number(params.minDeleteSec);
     if (isNaN(minDeleteSec) || minDeleteSec < 0) minDeleteSec = 0.02;
-    var rangesFromValidate = !!params.rangesFromValidate;
-    // Client already baked live B/A into perTrackRanges — do not re-apply/clamp again.
-    if (rangesFromValidate) {
-      marginBeforeSec = 0;
-      marginAfterSec = 0;
-    }
+    var marginRes5 = mazResolveCutMargins(params);
+    var marginBeforeSec = marginRes5.marginBeforeSec;
+    var marginAfterSec = marginRes5.marginAfterSec;
+    var rangesFromValidate = marginRes5.rangesFromValidate;
     var et = [], ei;
     for (ei = 0; ei < enabled.length; ei++) {
       var en = Number(enabled[ei]);
@@ -2865,21 +2935,33 @@ function executeAlternatingSectionPlan(paramsJson) {
     snap = mazSnapHeaders(seq, qeSeq);
     mazSetLinkedSel(false);
     var fps = mazFps(seq), seqDur = mazSeqDur(seq);
+    var frameDur5 = (fps > 0) ? (1 / fps) : 0.04;
     var keys = mazResolveCutTrackKeys(perTrack, enabled), summaries = [], errors = [], tk, si;
     var deletedCount = 0, deletedSeconds = 0, totalDeletes = 0, delIndex = 0, lastEmit = -999;
     var prepared = [];
     var preparedRangeCount5 = 0;
     var samplePrepared5 = "";
+    var sampleDiag5 = "";
     for (tk = 0; tk < keys.length; tk++) {
       var preIdx = keys[tk];
       var preRaw = perTrack[String(preIdx)] || [];
-      var preWork = mazPrepareRanges(preRaw, marginBeforeSec, marginAfterSec, seqDur, minSilenceSec);
+      var preWork = mazPrepareRanges(preRaw, marginBeforeSec, marginAfterSec, seqDur, minSilenceSec, fps);
       preWork.sort(function (a, b) { return a.start - b.start; });
       preparedRangeCount5 += preWork.length;
       if (!samplePrepared5 && preWork.length) {
         samplePrepared5 = "[" + Number(preWork[0].start).toFixed(3) + "," + Number(preWork[0].end).toFixed(3) + "]";
         if (preWork.length > 1) {
           samplePrepared5 += ",[" + Number(preWork[1].start).toFixed(3) + "," + Number(preWork[1].end).toFixed(3) + "]";
+        }
+        if (preRaw.length) {
+          var raw5 = preRaw[0], baked5 = preWork[0];
+          var keepB5 = Number(raw5.end) - Number(baked5.end);
+          var keepA5 = Number(baked5.start) - Number(raw5.start);
+          sampleDiag5 = "raw[" + Number(raw5.start).toFixed(4) + "," + Number(raw5.end).toFixed(4) +
+            "]→cut[" + Number(baked5.start).toFixed(4) + "," + Number(baked5.end).toFixed(4) +
+            "] keepBefore=" + keepB5.toFixed(4) + "s(" + (frameDur5 > 0 ? (keepB5 / frameDur5).toFixed(2) : "?") +
+            "fr) keepAfter=" + keepA5.toFixed(4) + "s(" + (frameDur5 > 0 ? (keepA5 / frameDur5).toFixed(2) : "?") +
+            "fr) fps=" + Number(fps).toFixed(3) + " mode=" + marginRes5.mode;
         }
       }
       var plan = mazBuildAlternatingSectionPlan(preWork, seqDur, 0.02);
@@ -2903,15 +2985,19 @@ function executeAlternatingSectionPlan(paramsJson) {
     }
     var marginInfo5 = {
       rangesFromValidate: rangesFromValidate,
-      requestedBeforeSec: isNaN(reqMarginBeforeSec5) ? null : reqMarginBeforeSec5,
-      requestedAfterSec: isNaN(reqMarginAfterSec5) ? null : reqMarginAfterSec5,
-      liveBeforeSec: isNaN(liveMarginBeforeSec5) ? null : liveMarginBeforeSec5,
-      liveAfterSec: isNaN(liveMarginAfterSec5) ? null : liveMarginAfterSec5,
+      requestedBeforeSec: marginRes5.requestedBeforeSec,
+      requestedAfterSec: marginRes5.requestedAfterSec,
+      liveBeforeSec: marginRes5.liveBeforeSec,
+      liveAfterSec: marginRes5.liveAfterSec,
       effectiveBeforeSec: marginBeforeSec,
       effectiveAfterSec: marginAfterSec,
+      marginMode: marginRes5.mode,
       minSilenceSec: minSilenceSec,
       preparedRangeCount: preparedRangeCount5,
-      samplePrepared: samplePrepared5 || "(none)"
+      samplePrepared: samplePrepared5 || "(none)",
+      sampleDiag: sampleDiag5 || "(none)",
+      fps: fps,
+      frameDurSec: frameDur5
     };
     if (totalDeletes < 1) totalDeletes = 1;
     // ── Phase A: resolve groups + link maps (NO delete yet) ──
@@ -3125,8 +3211,9 @@ function runAutoCut(paramsJson) {
     seq = app.project.activeSequence;
     mazEmitProgress(5, "Creating revert snapshot...");
     var params = mazParse(paramsJson), perTrack = params.perTrackRanges || {}, enabled = params.enabledTracks || [];
-    var marginBeforeSec = Number(params.marginBeforeSec); if (isNaN(marginBeforeSec)) marginBeforeSec = 0.08;
-    var marginAfterSec = Number(params.marginAfterSec); if (isNaN(marginAfterSec)) marginAfterSec = 0.08;
+    var marginResCut = mazResolveCutMargins(params);
+    var marginBeforeSec = marginResCut.marginBeforeSec;
+    var marginAfterSec = marginResCut.marginAfterSec;
     var minSilenceSec = Number(params.minSilenceSec); if (isNaN(minSilenceSec)) minSilenceSec = 0.35;
     var perTrackIndependent = !!params.perTrackIndependent, silenceMode = params.silenceMode ? String(params.silenceMode) : "keepSpaces";
     var et = [], ei; for (ei = 0; ei < enabled.length; ei++) { var en = Number(enabled[ei]); if (!isNaN(en) && en >= 0) et.push(en); } enabled = et;
@@ -3142,7 +3229,7 @@ function runAutoCut(paramsJson) {
     for (tk = 0; tk < keys.length; tk++) {
       var preIdx = keys[tk];
       var preRaw = perTrack[String(preIdx)] || [];
-      var preWork = mazPrepareRanges(preRaw, marginBeforeSec, marginAfterSec, seqDur, minSilenceSec);
+      var preWork = mazPrepareRanges(preRaw, marginBeforeSec, marginAfterSec, seqDur, minSilenceSec, fps);
       totalCuts += preWork.length;
       prepared.push({ trackIdx: preIdx, work: preWork });
     }

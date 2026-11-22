@@ -1050,15 +1050,41 @@
     }
     return parseSilence(out);
   }
-  function applyMarginsToSilence(raw, mb, ma, seqDur, minS) {
-    var prepared = [], i;
+  function sequenceFps() {
+    var data = inventoryCache || sequenceCache || {};
+    var fps = Number(data.frameRate || data.fps || data.videoFrameRate);
+    return (!isNaN(fps) && fps > 0) ? fps : 0;
+  }
+  /**
+   * Directional frame snap for silence delete windows:
+   * start→floor (tighten after-speech keep), end→ceil (tighten before-speech keep).
+   * Prevents Math.round razor drift from growing Margin Before into ~extra frames.
+   */
+  function snapSilenceWindow(startSec, endSec, fps) {
+    var s = Number(startSec), e = Number(endSec), f = Number(fps);
+    if (isNaN(s) || isNaN(e)) return { start: startSec, end: endSec };
+    if (isNaN(f) || f <= 0) return { start: s, end: e };
+    var s2 = Math.floor(s * f + 1e-9) / f;
+    var e2 = Math.ceil(e * f - 1e-9) / f;
+    if (e2 > s2) return { start: s2, end: e2 };
+    return { start: Math.round(s * f) / f, end: Math.round(e * f) / f };
+  }
+  function applyMarginsToSilence(raw, mb, ma, seqDur, minS, fps) {
+    var prepared = [], i, snapped;
     if (!raw || !raw.length) return prepared;
+    if (fps == null || fps === undefined) fps = sequenceFps();
     for (i = 0; i < raw.length; i++) {
       if (!raw[i]) continue;
       // A = padding after speech (shrink silence start); B = padding before speech (shrink silence end).
       var s = Number(raw[i].start) + ma;
       var e = Number(raw[i].end) - mb;
       if (isNaN(s) || isNaN(e)) continue;
+      if (s < 0) s = 0;
+      if (seqDur > 0 && e > seqDur) e = seqDur;
+      if (!(e > s)) continue;
+      snapped = snapSilenceWindow(s, e, fps);
+      s = snapped.start;
+      e = snapped.end;
       if (s < 0) s = 0;
       if (seqDur > 0 && e > seqDur) e = seqDur;
       if (e > s) prepared.push({ start: s, end: e });
@@ -1069,6 +1095,21 @@
       if ((prepared[i].end - prepared[i].start) >= minS) out.push(prepared[i]);
     }
     return out;
+  }
+  function logMarginBakeDiagnostics(label, rawArr, bakedArr, mb, ma, fps) {
+    var raw0 = rawArr && rawArr[0], baked0 = bakedArr && bakedArr[0];
+    if (!raw0 || !baked0) return;
+    var f = Number(fps) || sequenceFps() || 25;
+    var frameDur = 1 / f;
+    var keepB = Number(raw0.end) - Number(baked0.end);
+    var keepA = Number(baked0.start) - Number(raw0.start);
+    log((label ? (label + " ") : "") + "marginDiag · raw=[" +
+      Number(raw0.start).toFixed(4) + "," + Number(raw0.end).toFixed(4) +
+      "] cut=[" + Number(baked0.start).toFixed(4) + "," + Number(baked0.end).toFixed(4) +
+      "] · keepBefore=" + keepB.toFixed(4) + "s (" + (keepB / frameDur).toFixed(2) +
+      "fr) vs B=" + Number(mb).toFixed(4) + "s (" + (Number(mb) / frameDur).toFixed(2) +
+      "fr) · keepAfter=" + keepA.toFixed(4) + "s (" + (keepA / frameDur).toFixed(2) +
+      "fr) vs A=" + Number(ma).toFixed(4) + "s · fps=" + f.toFixed(3));
   }
   function cloneRanges(arr) {
     var out = [], i, s, e;
@@ -1104,15 +1145,20 @@
     var quiet = !!opts.quiet;
     var m = readLiveMargins();
     var seqDur = Number((inventoryCache || sequenceCache || {}).durationSeconds) || 0;
-    var next = {}, k, raw, margined, total = 0, rawTotal = 0;
+    var fps = sequenceFps();
+    var next = {}, k, raw, margined, total = 0, rawTotal = 0, loggedDiag = false;
     for (k in perTrackRawRanges) {
       if (!perTrackRawRanges.hasOwnProperty(k)) continue;
       raw = perTrackRawRanges[k] || [];
       rawTotal += raw.length;
-      margined = applyMarginsToSilence(raw, m.beforeSec, m.afterSec, seqDur, m.minSilenceSec);
+      margined = applyMarginsToSilence(raw, m.beforeSec, m.afterSec, seqDur, m.minSilenceSec, fps);
       next[k] = margined;
       total += margined.length;
       setCount(Number(k), margined.length);
+      if (!quiet && !loggedDiag && raw.length && margined.length) {
+        logMarginBakeDiagnostics("A" + (Number(k) + 1), raw, margined, m.beforeSec, m.afterSec, fps);
+        loggedDiag = true;
+      }
     }
     perTrackRanges = next;
     appliedMargins = {
@@ -1124,7 +1170,8 @@
     if (!quiet) {
       log("Margins live · B=" + m.beforeSec.toFixed(3) + "s A=" + m.afterSec.toFixed(3) +
         "s minSilence=" + m.minSilenceSec.toFixed(3) + "s · raw=" + rawTotal +
-        " → cutRanges=" + total + " · keys=[" + Object.keys(next).join(", ") + "]");
+        " → cutRanges=" + total + " · keys=[" + Object.keys(next).join(", ") + "]" +
+        (fps ? (" · fps=" + fps.toFixed(3)) : ""));
       for (k in next) {
         if (!next.hasOwnProperty(k) || !next[k] || !next[k].length) continue;
         log("  A" + (Number(k) + 1) + " sample " + formatRangeSample(next[k], 3) +
@@ -1492,7 +1539,8 @@
         marginBeforeSec,
         marginAfterSec,
         seqDur,
-        minSilenceSec
+        minSilenceSec,
+        sequenceFps()
       );
       perTrackRanges[String(trackIndex)] = mapped;
       setCount(trackIndex, mapped.length);
@@ -1500,6 +1548,7 @@
         " margins B=" + marginBeforeSec.toFixed(3) + "s A=" + marginAfterSec.toFixed(3) + "s" +
         " rawSample=" + formatRangeSample(rawMapped, 2) +
         " cutSample=" + formatRangeSample(mapped, 2));
+      logMarginBakeDiagnostics(label, rawMapped, mapped, marginBeforeSec, marginAfterSec, sequenceFps());
       return mapped;
     } finally {
       if (snapshot && !muteRestored) {
@@ -1787,28 +1836,44 @@
         throw new Error("No silence ranges for the currently enabled track(s). Re-run Validate.");
       }
       // Ranges already include live B/A → host must not re-apply (pass 0 + rangesFromValidate).
+      // Put margin flags FIRST so a truncated evalScript payload cannot lose them and
+      // fall back to host default 80ms (which stacked on B=70ms ≈ ~4 frames @25–30fps).
       var marginsAlreadyApplied = Object.keys(perTrackRawRanges).length > 0 || !!rangesFromValidate;
+      var fpsCut = sequenceFps();
+      var diagKey = enabled.length ? String(enabled[0]) : null;
+      if (diagKey && perTrackRawRanges[diagKey] && scopedRanges[diagKey]) {
+        logMarginBakeDiagnostics(
+          "Cut A" + (Number(diagKey) + 1),
+          perTrackRawRanges[diagKey],
+          scopedRanges[diagKey],
+          liveMargins.beforeSec,
+          liveMargins.afterSec,
+          fpsCut
+        );
+      }
       log("Cut scope · enabled=[" + enabled.map(function (ti) { return "A" + (ti + 1); }).join(",") +
         "] · perTrackKeys=[" + Object.keys(scopedRanges).join(", ") + "]" +
         " · margins B=" + liveMargins.beforeSec.toFixed(3) + "s A=" + liveMargins.afterSec.toFixed(3) +
         "s minSilence=" + liveMargins.minSilenceSec.toFixed(3) + "s" +
-        (marginsAlreadyApplied ? " (baked into perTrackRanges; host apply=0)" : " (host will apply)"));
+        (marginsAlreadyApplied ? " (baked into perTrackRanges; host apply=0)" : " (host will apply)") +
+        (fpsCut ? (" · fps=" + fpsCut.toFixed(3)) : ""));
       var params = {
-        perTrackRanges: scopedRanges,
-        enabledTracks: enabled,
+        rangesFromValidate: !!marginsAlreadyApplied,
+        marginsAlreadyApplied: !!marginsAlreadyApplied,
         marginBeforeSec: marginsAlreadyApplied ? 0 : liveMargins.beforeSec,
         marginAfterSec: marginsAlreadyApplied ? 0 : liveMargins.afterSec,
-        minSilenceSec: liveMargins.minSilenceSec,
         liveMarginBeforeSec: liveMargins.beforeSec,
         liveMarginAfterSec: liveMargins.afterSec,
+        minSilenceSec: liveMargins.minSilenceSec,
+        enabledTracks: enabled,
         silenceMode: "keepSpaces",
         perTrackIndependent: enabled.length > 1,
         cutLinkedItems: true,
         clearInOut: true,
-        rangesFromValidate: !!marginsAlreadyApplied,
         // Prelink-during-cut mode: Stage 4/5 keep links during edits; post is safety-only.
         deferClipRelink: false,
-        cutMode: "razorOnly"
+        cutMode: "razorOnly",
+        perTrackRanges: scopedRanges
       };
       // Preview Stage 5 classification in the UI log (host rebuilds the authoritative plan).
       var seqDurPreview = Number((inventoryCache || sequenceCache || {}).durationSeconds) || 0;
@@ -1840,8 +1905,10 @@
           "s · hostEffective B=" + Number(mi4.effectiveBeforeSec || 0).toFixed(3) +
           "s A=" + Number(mi4.effectiveAfterSec || 0).toFixed(3) +
           "s · rangesFromValidate=" + !!mi4.rangesFromValidate +
+          " · mode=" + (mi4.marginMode || "?") +
           " · preparedRanges=" + (mi4.preparedRangeCount != null ? mi4.preparedRangeCount : "?") +
-          " · sample=" + (mi4.samplePrepared || "(n/a)"));
+          " · sample=" + (mi4.samplePrepared || "(n/a)") +
+          (mi4.sampleDiag ? (" · diag=" + mi4.sampleDiag) : ""));
       }
       if (result.data && result.data.postCutRestoreMessage) {
         log(result.data.postCutRestoreMessage);
@@ -1888,18 +1955,19 @@
       setProgress(55, "Performing cuts...", "active");
       // Stage 5 — alternating Delete/Keep; reuse Stage-4 frozen groups + clip-link maps.
       var delParams = {
-        perTrackRanges: scopedRanges,
+        rangesFromValidate: !!marginsAlreadyApplied,
+        marginsAlreadyApplied: !!marginsAlreadyApplied,
+        marginBeforeSec: marginsAlreadyApplied ? 0 : liveMargins.beforeSec,
+        marginAfterSec: marginsAlreadyApplied ? 0 : liveMargins.afterSec,
+        liveMarginBeforeSec: liveMargins.beforeSec,
+        liveMarginAfterSec: liveMargins.afterSec,
+        minSilenceSec: liveMargins.minSilenceSec,
+        minDeleteSec: 0.02,
         enabledTracks: enabled,
         frozenGroups: frozenGroups,
         clipLinkMaps: clipLinkMaps,
-        marginBeforeSec: marginsAlreadyApplied ? 0 : liveMargins.beforeSec,
-        marginAfterSec: marginsAlreadyApplied ? 0 : liveMargins.afterSec,
-        minSilenceSec: liveMargins.minSilenceSec,
-        liveMarginBeforeSec: liveMargins.beforeSec,
-        liveMarginAfterSec: liveMargins.afterSec,
-        minDeleteSec: 0.02,
-        rangesFromValidate: !!marginsAlreadyApplied,
-        cutMode: "alternatingDelete"
+        cutMode: "alternatingDelete",
+        perTrackRanges: scopedRanges
       };
       log("Stage 5: executeAlternatingSectionPlan (link-before-delete" +
         (frozenGroups ? ", frozen groups" : "") +
@@ -1923,8 +1991,10 @@
           "s · hostEffective B=" + Number(mi5.effectiveBeforeSec || 0).toFixed(3) +
           "s A=" + Number(mi5.effectiveAfterSec || 0).toFixed(3) +
           "s · rangesFromValidate=" + !!mi5.rangesFromValidate +
+          " · mode=" + (mi5.marginMode || "?") +
           " · preparedRanges=" + (mi5.preparedRangeCount != null ? mi5.preparedRangeCount : "?") +
-          " · sample=" + (mi5.samplePrepared || "(n/a)"));
+          " · sample=" + (mi5.samplePrepared || "(n/a)") +
+          (mi5.sampleDiag ? (" · diag=" + mi5.sampleDiag) : ""));
       }
       if (delResult.data && delResult.data.postCutRestoreMessage) {
         log(delResult.data.postCutRestoreMessage);
