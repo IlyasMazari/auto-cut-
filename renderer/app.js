@@ -2014,6 +2014,7 @@
             " delete=" + (ds.regionsCut || 0) + "/" + (ds.regionsTotal || 0) +
             " lifted=" + (ds.clipsLifted || 0) +
             (ds.liftIndexClips != null ? (" idx=" + ds.liftIndexClips + "/qe" + (ds.liftIndexQe || 0) + "/dom" + (ds.liftIndexDom || 0)) : "") +
+            (ds.liftMode ? (" liftMode=" + ds.liftMode) : "") +
             " group=" + ((ds.linkedLabels && ds.linkedLabels.length) ? ds.linkedLabels.join("+") : "(solo)") +
             " wasLinked=" + (!!ds.wasLinked) +
             " prelinked=" + (ds.prelinked || 0) +

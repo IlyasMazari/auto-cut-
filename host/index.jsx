@@ -1164,31 +1164,32 @@ function mazIsClipType(item) {
     return t === "clip" || t.indexOf("clip") >= 0;
   } catch (e) { return !!item; }
 }
-/** fps-aware tolerance; post-razor edges often sit 1–2 frames off section times. */
+/** fps-aware tolerance; post-razor edges often sit 1–3 frames off section times. */
 function mazLiftTol(fps) {
   var f = Number(fps);
   var frame = (!isNaN(f) && f > 0) ? (1 / f) : 0.04;
-  var t = frame * 2.5;
-  if (t < 0.08) t = 0.08;
-  if (t > 0.25) t = 0.25;
+  var t = frame * 3;
+  if (t < 0.05) t = 0.05;
+  if (t > 0.12) t = 0.12;
   return t;
 }
 /**
- * True if clip belongs to silence window:
- * 1) full containment (with tol), 2) midpoint inside, 3) majority overlap.
+ * Silence-piece matcher — NEVER match a long spanning clip to a short window.
+ * (Bug: ov>=winDur*0.45 made one unsplit A/V clip match all 142 silences → delete=1 then 141 misses.)
  */
 function mazClipInLiftWindow(is, ie, startSec, endSec, tol) {
   if (isNaN(is) || isNaN(ie) || !(ie > is)) return false;
   if (!(endSec > startSec)) return false;
   var lo = startSec - tol, hi = endSec + tol;
+  var clipDur = ie - is, winDur = endSec - startSec;
+  // Hard reject: clip much longer than the silence section (= unsplit timeline span).
+  if (clipDur > (winDur + tol * 2 + 0.15)) return false;
   if (is >= lo && ie <= hi) return true;
   var mid = (is + ie) * 0.5;
-  if (mid >= startSec && mid <= endSec) return true;
+  if (mid >= startSec && mid <= endSec && clipDur <= (winDur * 1.75 + tol)) return true;
   var ov = Math.min(ie, endSec) - Math.max(is, startSec);
   if (ov <= 0) return false;
-  var clipDur = ie - is, winDur = endSec - startSec;
-  if (ov >= clipDur * 0.45) return true;
-  if (ov >= winDur * 0.45) return true;
+  if (ov >= clipDur * 0.6 && clipDur <= (winDur * 1.75 + tol)) return true;
   return false;
 }
 function mazRemoveClipItem(item) {
@@ -1205,23 +1206,59 @@ function mazRemoveClipItem(item) {
   } catch (e) { ok = false; }
   return ok;
 }
+/** Enumerate QE track items; do not trust stale numItems after mass razor. */
+function mazForEachQeTrackItem(qeSeq, kind, trackIndex, fn) {
+  var track = mazQe(qeSeq, kind, trackIndex);
+  if (!track || typeof fn !== "function") return 0;
+  var n = 0, ii, item, seen = 0, miss = 0, hardCap;
+  try { n = Number(track.numItems) || 0; } catch (e0) { n = 0; }
+  // After 100s of razors numItems can lag; keep scanning a bit past it.
+  hardCap = n + 64;
+  if (hardCap < 64) hardCap = 64;
+  if (hardCap > 20000) hardCap = 20000;
+  for (ii = 0; ii < hardCap; ii++) {
+    item = null;
+    try { item = track.getItemAt(ii); } catch (e1) { item = null; }
+    if (!item) {
+      miss++;
+      if (ii >= n && miss >= 3) break;
+      continue;
+    }
+    miss = 0;
+    seen++;
+    try { fn(item, ii, track); } catch (e2) {}
+  }
+  return seen;
+}
+function mazForEachDomTrackClip(seq, kind, trackIndex, fn) {
+  var tr = null, n = 0, ci, clip;
+  if (!seq || typeof fn !== "function") return 0;
+  try { tr = kind === "video" ? seq.videoTracks[trackIndex] : seq.audioTracks[trackIndex]; } catch (e0) { tr = null; }
+  if (!tr || !tr.clips) return 0;
+  try { n = Number(tr.clips.numItems) || 0; } catch (e1) { return 0; }
+  for (ci = 0; ci < n; ci++) {
+    try {
+      clip = tr.clips[ci];
+      if (!clip) continue;
+      fn(clip, ci, tr);
+    } catch (e2) {}
+  }
+  return n;
+}
 function mazFindQeClips(qeSeq, startSec, endSec, audioIdx, videoIdx, fps) {
   var found = [], tol = mazLiftTol(fps);
   function scan(kind, indices) {
-    var i, ii; for (i = 0; i < (indices || []).length; i++) {
-      var ti = Number(indices[i]); if (isNaN(ti)) continue;
-      var track = mazQe(qeSeq, kind, ti); if (!track) continue;
-      var n = 0; try { n = track.numItems; } catch (e) { continue; }
-      for (ii = 0; ii < n; ii++) {
-        try {
-          var item = track.getItemAt(ii); if (!mazIsClipType(item)) continue;
-          var is = mazSec(item.start, NaN), ie = mazSec(item.end, NaN);
-          if (isNaN(is) || isNaN(ie)) continue;
-          if (mazClipInLiftWindow(is, ie, startSec, endSec, tol)) {
-            found.push({ item: item, start: is, end: ie, trackIndex: ti, kind: kind, source: "qe" });
-          }
-        } catch (e2) {}
-      }
+    var i, ti;
+    for (i = 0; i < (indices || []).length; i++) {
+      ti = Number(indices[i]); if (isNaN(ti)) continue;
+      mazForEachQeTrackItem(qeSeq, kind, ti, function (item) {
+        if (!mazIsClipType(item)) return;
+        var is = mazSec(item.start, NaN), ie = mazSec(item.end, NaN);
+        if (isNaN(is) || isNaN(ie)) return;
+        if (mazClipInLiftWindow(is, ie, startSec, endSec, tol)) {
+          found.push({ item: item, start: is, end: ie, trackIndex: ti, kind: kind, source: "qe" });
+        }
+      });
     }
   }
   scan("audio", audioIdx); scan("video", videoIdx); return found;
@@ -1230,77 +1267,63 @@ function mazFindQeClips(qeSeq, startSec, endSec, audioIdx, videoIdx, fps) {
 function mazFindDomClips(seq, startSec, endSec, audioIdx, videoIdx, fps) {
   var found = [], tol = mazLiftTol(fps);
   function scan(kind, indices) {
-    var i, ci, ti, tr, clip, is, ie, n;
+    var i, ti;
     for (i = 0; i < (indices || []).length; i++) {
       ti = Number(indices[i]); if (isNaN(ti)) continue;
-      try { tr = kind === "video" ? seq.videoTracks[ti] : seq.audioTracks[ti]; } catch (e0) { tr = null; }
-      if (!tr || !tr.clips) continue;
-      n = 0; try { n = tr.clips.numItems; } catch (e1) { continue; }
-      for (ci = 0; ci < n; ci++) {
-        try {
-          clip = tr.clips[ci]; if (!clip) continue;
-          is = mazSec(clip.start, NaN); ie = mazSec(clip.end, NaN);
-          if (isNaN(is) || isNaN(ie)) continue;
-          if (mazClipInLiftWindow(is, ie, startSec, endSec, tol)) {
-            found.push({ item: clip, start: is, end: ie, trackIndex: ti, kind: kind, source: "dom" });
-          }
-        } catch (e2) {}
-      }
+      mazForEachDomTrackClip(seq, kind, ti, function (clip) {
+        var is = mazSec(clip.start, NaN), ie = mazSec(clip.end, NaN);
+        if (isNaN(is) || isNaN(ie)) return;
+        if (mazClipInLiftWindow(is, ie, startSec, endSec, tol)) {
+          found.push({ item: clip, start: is, end: ie, trackIndex: ti, kind: kind, source: "dom" });
+        }
+      });
     }
   }
   scan("audio", audioIdx); scan("video", videoIdx); return found;
 }
+function mazClipKey(kind, trackIndex, start, end) {
+  return String(kind) + ":" + String(trackIndex) + ":" + Number(start).toFixed(4) + ":" + Number(end).toFixed(4);
+}
 /**
- * Build a sorted-by-start clip index for group tracks once, then reuse across
- * many alternating deletes (avoids O(sections × clips) full QE rescans).
- * Prefers QE items; fills from standard DOM when QE times are unreadable.
+ * Build a sorted-by-start clip index for group tracks.
+ * Always merges QE + DOM (never skip DOM when QE has a few stale unsplit clips).
  */
 function mazBuildLiftClipIndex(qeSeq, audioIdx, videoIdx, seq) {
-  var index = { audio: {}, video: {}, clipCount: 0, qeCount: 0, domCount: 0 };
+  var index = { audio: {}, video: {}, clipCount: 0, qeCount: 0, domCount: 0, seen: {} };
   function ensureList(kind, ti) {
     if (!index[kind][ti]) index[kind][ti] = [];
     return index[kind][ti];
   }
+  function pushClip(kind, ti, item, is, ie, source) {
+    var key, list;
+    if (isNaN(is) || isNaN(ie) || !(ie > is)) return;
+    key = mazClipKey(kind, ti, is, ie);
+    if (index.seen[key]) return;
+    index.seen[key] = true;
+    list = ensureList(kind, ti);
+    list.push({ item: item, start: is, end: ie, trackIndex: ti, kind: kind, alive: true, source: source });
+    index.clipCount++;
+    if (source === "qe") index.qeCount++;
+    else index.domCount++;
+  }
   function buildQe(kind, indices) {
-    var i, ii, ti, track, n, item, is, ie, list;
+    var i, ti;
     for (i = 0; i < (indices || []).length; i++) {
       ti = Number(indices[i]); if (isNaN(ti)) continue;
-      track = mazQe(qeSeq, kind, ti); if (!track) continue;
-      n = 0; try { n = track.numItems; } catch (e) { continue; }
-      list = ensureList(kind, ti);
-      for (ii = 0; ii < n; ii++) {
-        try {
-          item = track.getItemAt(ii); if (!mazIsClipType(item)) continue;
-          is = mazSec(item.start, NaN); ie = mazSec(item.end, NaN);
-          if (isNaN(is) || isNaN(ie) || !(ie > is)) continue;
-          list.push({ item: item, start: is, end: ie, trackIndex: ti, kind: kind, alive: true, source: "qe" });
-          index.qeCount++;
-          index.clipCount++;
-        } catch (e2) {}
-      }
+      mazForEachQeTrackItem(qeSeq, kind, ti, function (item) {
+        if (!mazIsClipType(item)) return;
+        pushClip(kind, ti, item, mazSec(item.start, NaN), mazSec(item.end, NaN), "qe");
+      });
     }
   }
   function buildDom(kind, indices) {
-    var i, ci, ti, tr, clip, is, ie, n, list;
+    var i, ti;
     if (!seq) return;
     for (i = 0; i < (indices || []).length; i++) {
       ti = Number(indices[i]); if (isNaN(ti)) continue;
-      try { tr = kind === "video" ? seq.videoTracks[ti] : seq.audioTracks[ti]; } catch (e0) { tr = null; }
-      if (!tr || !tr.clips) continue;
-      n = 0; try { n = tr.clips.numItems; } catch (e1) { continue; }
-      list = ensureList(kind, ti);
-      // If QE already populated this track, skip DOM duplicates.
-      if (list.length) continue;
-      for (ci = 0; ci < n; ci++) {
-        try {
-          clip = tr.clips[ci]; if (!clip) continue;
-          is = mazSec(clip.start, NaN); ie = mazSec(clip.end, NaN);
-          if (isNaN(is) || isNaN(ie) || !(ie > is)) continue;
-          list.push({ item: clip, start: is, end: ie, trackIndex: ti, kind: kind, alive: true, source: "dom" });
-          index.domCount++;
-          index.clipCount++;
-        } catch (e2) {}
-      }
+      mazForEachDomTrackClip(seq, kind, ti, function (clip) {
+        pushClip(kind, ti, clip, mazSec(clip.start, NaN), mazSec(clip.end, NaN), "dom");
+      });
     }
   }
   buildQe("audio", audioIdx);
@@ -1330,7 +1353,6 @@ function mazFindClipsInIndex(index, startSec, endSec, audioIdx, videoIdx, fps) {
       for (ii = 0; ii < list.length; ii++) {
         ent = list[ii];
         if (!ent || !ent.alive) continue;
-        // Sorted by start — past window end (+tol) means later clips cannot overlap.
         if (ent.start > hi) break;
         if (mazClipInLiftWindow(ent.start, ent.end, startSec, endSec, tol)) found.push(ent);
       }
@@ -1353,6 +1375,29 @@ function mazLiftWindowFromIndex(index, startSec, endSec, audioIdx, videoIdx, fps
     } catch (e) {}
   }
   return removed;
+}
+/**
+ * Ensure razor splits exist at section edges, then lift only contained silence pieces.
+ * Used when the post-Stage-4 index under-reports clips (e.g. idx=2 after 568 razors).
+ */
+function mazEnsureRazorAndLift(qeSeq, seq, startSec, endSec, audioIdx, videoIdx, fps) {
+  if (endSec <= startSec) return 0;
+  function razorEdge(sec) {
+    try { mazRazorTracks(qeSeq, sec, fps, audioIdx, videoIdx); } catch (rz0) {}
+    // Sequence-level razor as backup when per-track razor reports OK but pieces don't appear.
+    try {
+      if (qeSeq && typeof qeSeq.razor === "function") {
+        var snapped = mazSnapSecToFrame(sec, fps);
+        var ticks = String(Math.round(Number(snapped) * MAZ_TICKS));
+        var tc = mazTc(snapped, fps);
+        try { qeSeq.razor(ticks); } catch (e0) {}
+        try { qeSeq.razor(tc); } catch (e1) {}
+      }
+    } catch (e2) {}
+  }
+  razorEdge(startSec);
+  razorEdge(endSec);
+  return mazLiftWindow(qeSeq, startSec, endSec, audioIdx, videoIdx, fps, seq);
 }
 function mazLiftWindow(qeSeq, startSec, endSec, audioIdx, videoIdx, fps, seq) {
   if (endSec <= startSec) return 0;
@@ -1377,7 +1422,8 @@ function mazLiftWindow(qeSeq, startSec, endSec, audioIdx, videoIdx, fps, seq) {
   if (n > 0) return n;
   n = passDom();
   if (n > 0) return n;
-  return passQe();
+  n = passQe();
+  return n;
 }
 function mazEnableQE() { if (typeof app.enableQE !== "function") throw new Error("QE unavailable"); app.enableQE(); if (typeof qe === "undefined" || !qe || !qe.project) throw new Error("QE project missing"); var qeSeq = qe.project.getActiveSequence(); if (!qeSeq) throw new Error("QE sequence missing"); return qeSeq; }
 function mazWalk(bin, visitor) {
@@ -3251,13 +3297,21 @@ function executeAlternatingSectionPlan(paramsJson) {
         djob.summary.liftIndexClips = liftIndex.clipCount || 0;
         djob.summary.liftIndexQe = liftIndex.qeCount || 0;
         djob.summary.liftIndexDom = liftIndex.domCount || 0;
-        if ((liftIndex.clipCount || 0) <= 0) {
-          // Hard refresh QE + rebuild once if the post-razor index is empty.
+        // Under-indexed after Stage 4 (classic: idx=2/qe2/dom0 on V+A despite hundreds of razors)
+        // → per-section ensure-razor + containment lift. Do not trust the stale 2-clip index.
+        var expectPieces = Math.max(4, (djob.deleteList.length || 0) * 2);
+        var useEnsureRazor = (liftIndex.clipCount || 0) < expectPieces;
+        djob.summary.liftMode = useEnsureRazor ? "ensureRazor" : "index";
+        if ((liftIndex.clipCount || 0) <= 0 || useEnsureRazor) {
           try { qeSeq = mazEnableQE(); } catch (qeR) {}
-          liftIndex = mazBuildLiftClipIndex(qeSeq, djob.group.audio, djob.group.video, seq);
-          djob.summary.liftIndexClips = liftIndex.clipCount || 0;
-          djob.summary.liftIndexQe = liftIndex.qeCount || 0;
-          djob.summary.liftIndexDom = liftIndex.domCount || 0;
+          if (!useEnsureRazor) {
+            liftIndex = mazBuildLiftClipIndex(qeSeq, djob.group.audio, djob.group.video, seq);
+            djob.summary.liftIndexClips = liftIndex.clipCount || 0;
+            djob.summary.liftIndexQe = liftIndex.qeCount || 0;
+            djob.summary.liftIndexDom = liftIndex.domCount || 0;
+            useEnsureRazor = (liftIndex.clipCount || 0) < expectPieces;
+            djob.summary.liftMode = useEnsureRazor ? "ensureRazor" : "index";
+          }
         }
         var missStreak = 0;
         for (si = 0; si < djob.deleteList.length; si++) {
@@ -3270,11 +3324,17 @@ function executeAlternatingSectionPlan(paramsJson) {
           }
           try {
             var sec = djob.deleteList[si];
-            var lifted = mazLiftWindowFromIndex(liftIndex, sec.start, sec.end, djob.group.audio, djob.group.video, fps);
+            var lifted = 0;
+            if (!useEnsureRazor) {
+              lifted = mazLiftWindowFromIndex(liftIndex, sec.start, sec.end, djob.group.audio, djob.group.video, fps);
+            }
             if (lifted <= 0) {
-              lifted = mazLiftWindow(qeSeq, sec.start, sec.end, djob.group.audio, djob.group.video, fps, seq);
+              // Always ensure edge razors then lift contained pieces (QE then DOM).
+              lifted = mazEnsureRazorAndLift(qeSeq, seq, sec.start, sec.end, djob.group.audio, djob.group.video, fps);
               if (lifted > 0) {
-                liftIndex = mazBuildLiftClipIndex(qeSeq, djob.group.audio, djob.group.video, seq);
+                if (!useEnsureRazor) {
+                  liftIndex = mazBuildLiftClipIndex(qeSeq, djob.group.audio, djob.group.video, seq);
+                }
                 missStreak = 0;
               } else {
                 missStreak++;
@@ -3285,21 +3345,21 @@ function executeAlternatingSectionPlan(paramsJson) {
             djob.summary.clipsLifted += lifted;
             if (lifted <= 0) {
               var miss = "No clips lifted on " + djob.trackName + " [" + sec.start.toFixed(3) + "," + sec.end.toFixed(3) + "] kind=" + sec.kind + " group=" + djob.labels.join("+") +
-                " idxClips=" + (liftIndex.clipCount || 0) + " qe=" + (liftIndex.qeCount || 0) + " dom=" + (liftIndex.domCount || 0);
+                " idxClips=" + (liftIndex.clipCount || 0) + " qe=" + (liftIndex.qeCount || 0) + " dom=" + (liftIndex.domCount || 0) +
+                " mode=" + (djob.summary.liftMode || "?");
               djob.summary.errors.push(miss);
               errors.push({ trackIndex: djob.trackIdx, trackName: djob.trackName, start: sec.start, end: sec.end, kind: sec.kind, error: miss });
-              // Rebuild early and often on a cold miss streak (stale QE refs after razor).
               if (missStreak >= 3) {
                 try { qeSeq = mazEnableQE(); } catch (qeR2) {}
-                liftIndex = mazBuildLiftClipIndex(qeSeq, djob.group.audio, djob.group.video, seq);
+                useEnsureRazor = true;
+                djob.summary.liftMode = "ensureRazor";
                 missStreak = 0;
               }
             } else {
               deletedCount++;
               deletedSeconds += (sec.end - sec.start);
               djob.summary.regionsCut++;
-              // Refresh index periodically so DOM/QE refs stay valid after many removes.
-              if ((djob.summary.regionsCut % 20) === 0) {
+              if (!useEnsureRazor && (djob.summary.regionsCut % 20) === 0) {
                 liftIndex = mazBuildLiftClipIndex(qeSeq, djob.group.audio, djob.group.video, seq);
               }
             }
