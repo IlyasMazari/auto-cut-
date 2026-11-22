@@ -1,13 +1,20 @@
 # Dependencies
 node_modules/
 
-# Build outputs
+# Build / packager outputs
 dist/
 dist-rebuild/
+out/
+release/
+*.asar
 
-# Logs / temp
+# Logs / temp / cache
 *.log
 *.tmp
+*.temp
+.cache/
+tmp/
+temp/
 
 # OS junk
 Thumbs.db
@@ -17,3 +24,21 @@ Desktop.ini
 # Bundled FFmpeg binary (heavy; keep local/bin out of VCS)
 bin/*.exe
 bin/ffmpeg
+bin/ffprobe
+bin/ffprobe.exe
+
+# Local Cursor / IDE metadata (never commit)
+.cursor/
+
+# Protected local backup snapshots (read-only reference; never commit/overwrite)
+_backup_*/
+*_backup_v*_stable/
+*_backup_vl_stable/
+*_backup_pre_prelink_*/
+
+# Ephemeral session / build-verify dumps (do not re-commit)
+BUILD_VERIFY_*.md
+DIAGNOSTIC_*.md
+SESSION_STATUS.md
+SNAPSHOT_*.md
+TECHNICAL_AUDIT_*.md
