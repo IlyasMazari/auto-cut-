@@ -48,6 +48,8 @@
   var progressFill = document.getElementById("progressFill");
   var progressTrack = progressPanel ? progressPanel.querySelector(".progress-track") : null;
   var sequenceCache = null, perTrackRanges = {}, cachedFfmpeg = null;
+  var rangesFromValidate = false;
+  var inventoryCache = null; // full Stage-1 inventory reused by Validate/Cut
   var activeBackupId = null, revertSnapshot = null;
   // mediaPath -> { size, mtimeMs, info: { streamCount, streams, activeIndexes, ... } }
   var probeCache = typeof Map !== "undefined" ? new Map() : null;
@@ -974,124 +976,216 @@
     }
     return parseSilence(out);
   }
-  async function analyze() {
-    if (!sequenceCache) throw new Error("Refresh sequence first.");
+  function applyMarginsToSilence(raw, mb, ma, seqDur, minS) {
+    var prepared = [], i;
+    if (!raw || !raw.length) return prepared;
+    for (i = 0; i < raw.length; i++) {
+      if (!raw[i]) continue;
+      var s = Number(raw[i].start) + ma;
+      var e = Number(raw[i].end) - mb;
+      if (isNaN(s) || isNaN(e)) continue;
+      if (s < 0) s = 0;
+      if (seqDur > 0 && e > seqDur) e = seqDur;
+      if (e > s) prepared.push({ start: s, end: e });
+    }
+    prepared = mergeRanges(prepared);
+    var out = [];
+    for (i = 0; i < prepared.length; i++) {
+      if ((prepared[i].end - prepared[i].start) >= minS) out.push(prepared[i]);
+    }
+    return out;
+  }
+  async function allocValidatePaths(trackIndex) {
+    if (bridge && typeof bridge.allocValidatePaths === "function") {
+      return bridge.allocValidatePaths(trackIndex);
+    }
+    var nr = nodeRequire();
+    if (!nr) throw new Error("Cannot allocate temp WAV paths.");
+    var pathMod = nr("path"), osMod = nr("os");
+    var id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+    var tag = "A" + (Number(trackIndex) + 1) + "-";
+    return {
+      id: id,
+      rawPath: pathMod.join(osMod.tmpdir(), "mazari_raw_render_" + tag + id + ".wav"),
+      monoPath: pathMod.join(osMod.tmpdir(), "mazari_mono_" + tag + id + ".wav")
+    };
+  }
+  async function unlinkTemp(filePath) {
+    if (!filePath) return false;
+    if (bridge && typeof bridge.unlinkTemp === "function") {
+      try { return !!(await bridge.unlinkTemp(filePath)); } catch (e) { return false; }
+    }
+    var nr = nodeRequire();
+    if (!nr) return false;
+    try {
+      var fs = nr("fs");
+      if (fs.existsSync(filePath)) { fs.unlinkSync(filePath); return true; }
+    } catch (e2) {}
+    return false;
+  }
+  async function transcodeToMono(rawPath, monoPath) {
+    var res = await runFfmpeg(
+      ["-hide_banner", "-y", "-i", rawPath, "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le", monoPath],
+      { mode: "text", timeoutMs: 600000 }
+    );
+    if (res.err) {
+      throw new Error("Mono transcode failed: " + (res.err.message || res.err));
+    }
+    var nr = nodeRequire();
+    if (nr) {
+      try {
+        if (!nr("fs").existsSync(monoPath)) throw new Error("Mono WAV missing after transcode.");
+      } catch (e) {
+        if (/Mono WAV missing/.test(String(e))) throw e;
+      }
+    }
+    return monoPath;
+  }
+  /**
+   * Stage 2 Validate for one track:
+   * mute isolate → Premiere WAV export → unmute → mono FFmpeg → auto-threshold + silencedetect.
+   * Mono WAV is timeline-accurate (no source in/out remapping).
+   */
+  async function validateTrack(trackIndex, jobIndex, totalJobs) {
+    var label = "A" + (Number(trackIndex) + 1);
+    var ui = trackUi(trackIndex);
     var minSilenceSec = Math.max(0.05, numInput("minSilenceMs", 350) / 1000);
     var talkSec = Math.max(0, numInput("minTalkMs", 200) / 1000);
-    var tracks = sequenceCache.audioTracks || [], clips = sequenceCache.audioClips || [], ti;
-    var jobs = [], path, ji, totalRanges = 0;
-    perTrackRanges = {};
-    setProgress(5, "Starting audio analysis...", "active");
-    for (ti = 0; ti < tracks.length; ti++) {
-      var idx = Number(tracks[ti].index), ui = trackUi(idx);
-      if (!ui.enabled) { setCount(idx, 0); continue; }
-      var clip = pickClip(clips, idx);
-      var label = "A" + (idx + 1);
-      if (!clip || !clip.mediaPath) { log(label + ": skipped (no mediaPath)"); setCount(idx, 0); continue; }
-      path = String(clip.mediaPath);
-      jobs.push({ idx: idx, ui: ui, clip: clip, label: label, path: path });
+    var marginBeforeSec = Math.max(0, numInput("marginBeforeMs", 80) / 1000);
+    var marginAfterSec = Math.max(0, numInput("marginAfterMs", 80) / 1000);
+    var seqDur = Number((inventoryCache || sequenceCache || {}).durationSeconds) || 0;
+    var paths = await allocValidatePaths(trackIndex);
+    var snapshot = null;
+    var muteRestored = false;
+    function basePct(stepFrac) {
+      var start = 8 + (jobIndex / Math.max(1, totalJobs)) * 84;
+      var end = 8 + ((jobIndex + 1) / Math.max(1, totalJobs)) * 84;
+      return Math.floor(start + (end - start) * stepFrac);
     }
-    if (!jobs.length) {
-      setProgress(100, "Analysis complete · 0 silence ranges", "done");
-      return perTrackRanges;
-    }
-    var totalJobs = jobs.length || 1;
-    function trackSpan(jobIndex) {
-      var start = 10 + (jobIndex / totalJobs) * 80;
-      var end = 10 + ((jobIndex + 1) / totalJobs) * 80;
-      return { start: start, end: end };
-    }
-    // Pass A = first half of track span, Pass B = second half; FFmpeg time= interpolates within each half
-    function makeTrackPassProgress(jobIndex, labelText, passHalf, durationSec) {
-      var span = trackSpan(jobIndex);
-      var halfW = (span.end - span.start) * 0.5;
-      var base = span.start + (passHalf === 1 ? halfW : 0);
-      return function (timeSec) {
-        var frac = 0;
-        if (durationSec > 0.25 && timeSec != null && !isNaN(timeSec)) {
-          frac = timeSec / durationSec;
-          if (frac < 0) frac = 0;
-          if (frac > 0.99) frac = 0.99;
-        }
-        var pct = Math.floor(base + halfW * frac);
-        if (pct < 10) pct = 10;
-        if (pct > 90) pct = 90;
-        setProgress(pct, labelText, "active");
-      };
-    }
-    for (ji = 0; ji < jobs.length; ji++) {
-      var job = jobs[ji];
-      idx = job.idx; ui = job.ui; clip = job.clip; label = job.label;
-      var streamIndex = Number(ui.streamIndex);
-      if (isNaN(streamIndex) || streamIndex < 0) streamIndex = Number(clip.sourceAudioStreamIndex);
-      if (isNaN(streamIndex) || streamIndex < 0) streamIndex = 0;
-      applyStreamToClips(idx, streamIndex);
-      var sc = streamCountForPath(clip.mediaPath);
-      var durSec = clipAnalyzeDurationSec(clip);
-      var span0 = trackSpan(ji);
-      setProgress(Math.floor(span0.start), "Analyzing " + label + " (" + (ji + 1) + "/" + totalJobs + ")...", "active");
-      log("Queued " + label + " -> 0:a:" + streamIndex +
-        (sc ? " (of " + sc + " streams)" : "") + " · " + clip.mediaPath);
-      await yieldUi(20);
+    try {
+      setProgress(basePct(0.05), "Muting tracks (" + label + ")...", "active");
+      log(label + " Validate: preparing mute isolation…");
+      var prep = parseHost(await evalHost(
+        'mazPrepareTrackForRender("' + esc(JSON.stringify({ trackIndex: Number(trackIndex) })) + '")',
+        TIMEOUT_HEAVY_MS
+      ));
+      if (!prep.ok) throw new Error(prep.message || "mazPrepareTrackForRender failed");
+      snapshot = prep.data && prep.data.snapshot ? prep.data.snapshot : null;
+      if (!snapshot) throw new Error("Mute snapshot missing from prepare.");
+
+      setProgress(basePct(0.2), "Rendering audio in Premiere Pro (" + label + ")...", "active");
+      log(label + " Validate: exporting sequence mix → " + paths.rawPath);
+      var exp = parseHost(await evalHost(
+        'mazExportTrackAudioWav("' + esc(JSON.stringify({
+          outputPath: paths.rawPath,
+          workAreaType: 0
+        })) + '")',
+        TIMEOUT_HEAVY_MS
+      ));
+      if (!exp.ok) throw new Error(exp.message || "mazExportTrackAudioWav failed");
+      if (exp.data && exp.data.durationSeconds && !seqDur) {
+        seqDur = Number(exp.data.durationSeconds) || seqDur;
+      }
+
+      setProgress(basePct(0.4), "Transcoding render to mono (" + label + ")...", "active");
+      log(label + " Validate: FFmpeg mono -ac 1 -ar 48000…");
+      await transcodeToMono(paths.rawPath, paths.monoPath);
+      await unlinkTemp(paths.rawPath);
+
+      setProgress(basePct(0.55), "Unmuting tracks (" + label + ")...", "active");
+      var rest = parseHost(await evalHost(
+        'mazRestoreTrackMuteStates("' + esc(JSON.stringify({ snapshot: snapshot })) + '")',
+        TIMEOUT_HEAVY_MS
+      ));
+      muteRestored = !!(rest && rest.ok);
+      if (!rest.ok) log(label + " WARN unmute: " + (rest.message || "restore failed"));
+
+      var durSec = seqDur > 0 ? seqDur : 0;
       var p20 = null, p80 = null, thresh;
       if (ui.mode === "manual") {
         thresh = ui.manualDb; if (isNaN(thresh)) thresh = -40;
         log(label + " Manual threshold=" + thresh + "dB (skip Pass A)");
-        setProgress(Math.floor(span0.start + (span0.end - span0.start) * 0.5), "Analyzing " + label + " (Pass B)...", "active");
       } else {
-        log(label + " Pass A (astats) start…");
+        setProgress(basePct(0.65), "Auto-threshold (astats) " + label + "…", "active");
+        log(label + " Pass A (astats) on mono WAV…");
         var adapted = computeAdaptiveThreshold(
-          await runAstats(
-            clip.mediaPath,
-            streamIndex,
-            makeTrackPassProgress(ji, "Analyzing " + label + " Pass A (astats)...", 0, durSec)
-          ),
+          await runAstats(paths.monoPath, 0, function (t) {
+            var frac = durSec > 0.25 && t != null ? Math.min(0.99, Math.max(0, t / durSec)) : 0;
+            setProgress(basePct(0.65 + 0.12 * frac), "Auto-threshold (astats) " + label + "…", "active");
+          }),
           -40
         );
         thresh = adapted.threshold; p20 = adapted.noiseFloor; p80 = adapted.speechLevel;
-        log(label + " Pass A (astats) done · P20=" + (p20 == null ? "n/a" : p20) +
+        log(label + " Pass A done · P20=" + (p20 == null ? "n/a" : p20) +
           " P80=" + (p80 == null ? "n/a" : p80) + " thresh=" + thresh + "dB");
-        await yieldUi(20);
       }
-      log(label + " Pass B (silencedetect) start @ " + thresh + "dB…");
-      var mapped = absorbShortTalk(
-        mapClipSilenceToTimeline(
-          clip,
-          await runSilenceDetect(
-            clip.mediaPath,
-            streamIndex,
-            thresh,
-            minSilenceSec,
-            makeTrackPassProgress(
-              ji,
-              "Analyzing " + label + " Pass B (silence)...",
-              1,
-              durSec
-            )
-          )
-        ),
-        talkSec
+
+      setProgress(basePct(0.8), "Silencedetect " + label + "…", "active");
+      log(label + " Pass B (silencedetect) @ " + thresh + "dB…");
+      var silence = await runSilenceDetect(
+        paths.monoPath,
+        0,
+        thresh,
+        minSilenceSec,
+        function (t) {
+          var frac = durSec > 0.25 && t != null ? Math.min(0.99, Math.max(0, t / durSec)) : 0;
+          setProgress(basePct(0.8 + 0.12 * frac), "Silencedetect " + label + "…", "active");
+        }
       );
-      mapped = mergeRanges(mapped);
-      perTrackRanges[String(idx)] = mapped;
-      setCount(idx, mapped.length);
-      totalRanges += mapped.length;
-      setProgress(
-        Math.floor(span0.end > 90 ? 90 : span0.end),
-        "Analyzed " + (ji + 1) + "/" + totalJobs + " tracks · " + label,
-        "active"
-      );
-      log(label + " Pass B (silencedetect) done · silences=" + mapped.length);
-      var sample = mapped.slice(0, 3).map(function (r) {
-        return "[" + r.start.toFixed(3) + ", " + r.end.toFixed(3) + "]";
-      }).join(", ");
-      log(label + " stream=" + streamIndex +
-        " inPoint=" + Number(clip.inPointSeconds || 0).toFixed(3) +
-        " P20=" + (p20 == null ? "n/a" : p20) + " P80=" + (p80 == null ? "n/a" : p80) +
-        " thresh=" + thresh + "dB sample=" + (sample || "(none)"));
+      // Timeline-accurate mono render: no source→timeline remap.
+      var mapped = absorbShortTalk(silence, talkSec);
+      mapped = applyMarginsToSilence(mapped, marginBeforeSec, marginAfterSec, seqDur, minSilenceSec);
+      perTrackRanges[String(trackIndex)] = mapped;
+      setCount(trackIndex, mapped.length);
+      log(label + " Validate done · silences=" + mapped.length +
+        " margins B=" + marginBeforeSec + "s A=" + marginAfterSec + "s" +
+        " sample=" + (mapped.slice(0, 3).map(function (r) {
+          return "[" + r.start.toFixed(3) + "," + r.end.toFixed(3) + "]";
+        }).join(", ") || "(none)"));
+      return mapped;
+    } finally {
+      if (snapshot && !muteRestored) {
+        try {
+          setProgress(basePct(0.95), "Unmuting tracks (" + label + ")...", "active");
+          await evalHost(
+            'mazRestoreTrackMuteStates("' + esc(JSON.stringify({ snapshot: snapshot })) + '")',
+            TIMEOUT_HEAVY_MS
+          );
+        } catch (re) {
+          log(label + " unmute finally failed: " + String(re && re.message ? re.message : re));
+        }
+      }
+      await unlinkTemp(paths.rawPath);
+      await unlinkTemp(paths.monoPath);
+    }
+  }
+  async function validate() {
+    var inv = inventoryCache || sequenceCache;
+    if (!inv) throw new Error("Refresh sequence first.");
+    var tracks = inv.audioTracks || [], ti;
+    var jobs = [];
+    perTrackRanges = {};
+    rangesFromValidate = false;
+    setProgress(5, "Starting…", "active");
+    for (ti = 0; ti < tracks.length; ti++) {
+      var idx = Number(tracks[ti].index);
+      if (!trackUi(idx).enabled) { setCount(idx, 0); continue; }
+      jobs.push(idx);
+    }
+    if (!jobs.length) {
+      setProgress(100, "Validate complete · 0 tracks", "done");
+      return perTrackRanges;
+    }
+    setProgress(8, "Preparing timeline…", "active");
+    await loadHost(TIMEOUT_HEAVY_MS);
+    var totalRanges = 0, ji;
+    for (ji = 0; ji < jobs.length; ji++) {
+      var mapped = await validateTrack(jobs[ji], ji, jobs.length);
+      totalRanges += (mapped && mapped.length) ? mapped.length : 0;
       await yieldUi(20);
     }
-    setProgress(100, "Analysis complete · " + totalRanges + " silence ranges", "done");
+    rangesFromValidate = true;
+    setProgress(100, "Validate complete · " + totalRanges + " silence ranges", "done");
     return perTrackRanges;
   }
   async function refreshSequence(opts) {
@@ -1116,13 +1210,34 @@
         if (!quiet) playNotificationSound("error");
         return;
       }
-      sequenceCache = result.data; perTrackRanges = {};
+      sequenceCache = result.data;
+      inventoryCache = result.data;
+      perTrackRanges = {};
+      rangesFromValidate = false;
       // Keep activeBackupId across refresh so Revert/Done stay available after cut.
       setActionButtons({ cut: false, revert: hasActiveBackup(), done: hasActiveBackup() });
       renderMeta(result.data);
+      var nGroups = (result.data.characterGroups && result.data.characterGroups.length) || 0;
+      var nVClips = (result.data.videoClips && result.data.videoClips.length) || 0;
+      log("Inventory v" + (result.data.inventoryVersion || 1) +
+        " · A-clips=" + ((result.data.audioClips && result.data.audioClips.length) || 0) +
+        " · V-clips=" + nVClips +
+        " · groups=" + nGroups);
+      if (result.data.characterGroups) {
+        var gi;
+        for (gi = 0; gi < Math.min(result.data.characterGroups.length, 12); gi++) {
+          var g = result.data.characterGroups[gi];
+          var gA = (g.audio || []).map(function (a) { return "A" + (Number(a) + 1); }).join("+");
+          var gV = (g.video || []).map(function (v) { return "V" + (Number(v) + 1); }).join("+");
+          log("  " + (g.trackName || ("A" + (g.trackIndex + 1))) + " group=" +
+            [gV, gA].filter(Boolean).join("+") + " · " + (g.method || "none"));
+        }
+      }
+      // Stream probing is optional metadata for UI badges; Validate uses Premiere mono render.
       setStatus("pending", "Probing media streams…");
       setProgress(25, "Probing audio streams (0/?)...", "active");
       await enrichSequenceStreams(sequenceCache);
+      inventoryCache = sequenceCache;
       logStreamMapping(sequenceCache);
       renderTracks(sequenceCache);
       var nTracks = (result.data.audioTracks && result.data.audioTracks.length) || 0;
@@ -1150,22 +1265,25 @@
   }
   async function onAnalyze() {
     if (btnAnalyze) btnAnalyze.disabled = true;
-    setStatus("pending", "Analyzing…");
-    setProgress(5, "Starting audio analysis...", "active");
-    log("Analyze start (no timeline edits).");
-    // Yield so CEP panel repaints before first FFmpeg spawn.
+    setStatus("pending", "Validating…");
+    setProgress(5, "Starting…", "active");
+    log("Validate start (mute → render → unmute → mono → auto-threshold).");
     await yieldUi(20);
     try {
+      if (!inventoryCache && !sequenceCache) {
+        throw new Error("Refresh sequence first to build timeline inventory.");
+      }
       resolveFfmpeg();
       await yieldUi(20);
-      await analyze();
-      setStatus("ok", "Analyze complete");
-      log("perTrackRanges keys: " + Object.keys(perTrackRanges).join(", "));
+      await validate();
+      setStatus("ok", "Validate complete");
+      log("perTrackRanges keys: " + Object.keys(perTrackRanges).join(", ") +
+        (rangesFromValidate ? " (margins applied)" : ""));
       setActionButtons({ cut: hasAnyRanges(perTrackRanges), revert: hasActiveBackup(), done: hasActiveBackup() });
       playNotificationSound("success");
     } catch (e) {
-      setProgress(currentProgressPct || 0, "Analyze failed", "error");
-      setStatus("error", "Analyze failed"); log(String(e && e.message ? e.message : e));
+      setProgress(currentProgressPct || 0, "Validate failed", "error");
+      setStatus("error", "Validate failed"); log(String(e && e.message ? e.message : e));
       setActionButtons({ cut: false, revert: hasActiveBackup(), done: hasActiveBackup() });
       playNotificationSound("error");
     } finally { if (btnAnalyze) btnAnalyze.disabled = false; }
@@ -1192,22 +1310,25 @@
     if (btnCut) btnCut.disabled = true;
     if (btnRevert) btnRevert.disabled = true;
     if (btnDone) btnDone.disabled = true;
-    setStatus("pending", "Creating backup + cutting…");
+    setStatus("pending", "Stage 3–5: backup + razor + delete…");
     setProgress(5, "Creating revert snapshot...", "active");
     try {
       await loadHost();
-      log("Creating revert snapshot before Auto-Cut…");
+      // Stage 3 — mandatory verified snapshot before any timeline modification
+      log("Stage 3: createRevertSnapshot before razor…");
       var snapRaw = parseHost(await evalHost("createRevertSnapshot()", TIMEOUT_HEAVY_MS));
       if (snapRaw.timeout) throw new Error(snapRaw.message || "createRevertSnapshot timed out");
       if (!snapRaw.ok || !snapRaw.data) throw new Error(snapRaw.message || "createRevertSnapshot failed");
       setBackupState(snapRaw.data);
       if (!activeBackupId) throw new Error("createRevertSnapshot did not return backupId");
-      log("Backup ready · id=" + activeBackupId +
+      if (!(revertSnapshot.backupId || revertSnapshot.backupSequenceId || revertSnapshot.backupName)) {
+        throw new Error("Snapshot missing backupId/backupName — aborting before razor.");
+      }
+      log("Stage 3 OK · backupId=" + activeBackupId +
         " · name=" + (revertSnapshot.backupName || "(unnamed)") +
         " · original=\"" + (revertSnapshot.originalName || "Sequence") + "\"");
-      setProgress(10, "Cutting timeline...", "active");
+      setProgress(10, "Setting up cut points...", "active");
       var enabled = enabledTrackIndexes();
-      // Re-check after snapshot in case UI changed
       conflicts = linkedGroupConflicts(enabled);
       if (conflicts.length) {
         throw new Error("Duplicate linked-group tracks still enabled — aborting cut.");
@@ -1215,25 +1336,38 @@
       var params = {
         perTrackRanges: perTrackRanges,
         enabledTracks: enabled,
-        marginBeforeSec: Math.max(0, numInput("marginBeforeMs", 80) / 1000),
-        marginAfterSec: Math.max(0, numInput("marginAfterMs", 80) / 1000),
+        marginBeforeSec: rangesFromValidate ? 0 : Math.max(0, numInput("marginBeforeMs", 80) / 1000),
+        marginAfterSec: rangesFromValidate ? 0 : Math.max(0, numInput("marginAfterMs", 80) / 1000),
         minSilenceSec: Math.max(0.05, numInput("minSilenceMs", 350) / 1000),
         silenceMode: "keepSpaces",
         perTrackIndependent: enabled.length > 1,
         cutLinkedItems: true,
-        clearInOut: true
+        clearInOut: true,
+        rangesFromValidate: !!rangesFromValidate,
+        cutMode: "razorOnly"
       };
-      var raw = await evalHost('runAutoCut("' + esc(JSON.stringify(params)) + '")', TIMEOUT_HEAVY_MS);
+      // Preview Stage 5 classification in the UI log (host rebuilds the authoritative plan).
+      var seqDurPreview = Number((inventoryCache || sequenceCache || {}).durationSeconds) || 0;
+      var eiPrev;
+      for (eiPrev = 0; eiPrev < enabled.length; eiPrev++) {
+        var preview = buildAlternatingPlan(
+          perTrackRanges[String(enabled[eiPrev])] || [],
+          seqDurPreview
+        );
+        log("A" + (enabled[eiPrev] + 1) + " Stage 5 plan · first=" + preview.firstKind +
+          " · sections=" + preview.sections.length +
+          " · delete=" + preview.deleteCount + " keep=" + preview.keepCount);
+      }
+      log("Stage 4: runAutoRazor (cutMode=razorOnly, marginsAlreadyApplied=" + !!rangesFromValidate + ")…");
+      var raw = await evalHost('runAutoRazor("' + esc(JSON.stringify(params)) + '")', TIMEOUT_HEAVY_MS);
       var result = parseHost(raw);
-      if (result.timeout) throw new Error(result.message || "runAutoCut timed out");
-      log(result.message || "runAutoCut finished");
+      if (result.timeout) throw new Error(result.message || "runAutoRazor timed out");
+      if (hostMissingFn(raw, "runAutoRazor")) {
+        throw new Error("Host missing runAutoRazor — reload the Mazari AutoCut CEP panel.");
+      }
+      log(result.message || "runAutoRazor finished");
       if (result.data && result.data.postCutRestoreMessage) {
         log(result.data.postCutRestoreMessage);
-      } else if (result.data && result.data.postCutRestore) {
-        var pcr = result.data.postCutRestore;
-        log("Post-cut state restored: locks=" + (pcr.locks ? "restored" : "skipped") +
-          ", syncLocks=" + (pcr.syncLocks ? "restored" : "skipped") +
-          ", relinkedSegments=" + (pcr.relinkedSegments || 0));
       }
       if (result.data && result.data.trackSummaries) {
         var i, j;
@@ -1243,10 +1377,9 @@
           var isoA = (ts.isolatedAudioTracks || []).map(function (a) { return "A" + (Number(a) + 1); }).join(",");
           log(
             (ts.trackName || ts.trackLabel || ("A" + (ts.trackIndex + 1))) +
-            " ranges=" + (ts.rangesProcessed != null ? ts.rangesProcessed : ts.regionsTotal) +
+            " bounds=" + (ts.boundariesTotal != null ? ts.boundariesTotal : "?") +
             " razors=" + (ts.razorsApplied || 0) +
-            " lifted=" + (ts.clipsLifted || 0) +
-            " cut=" + ts.regionsCut + "/" + ts.regionsTotal +
+            " mode=" + (ts.cutMode || "razorOnly") +
             " isoV=[" + isoV + "] isoA=[" + isoA + "]" +
             " group=" + ((ts.linkedLabels && ts.linkedLabels.length) ? ts.linkedLabels.join("+") : "(solo)")
           );
@@ -1258,14 +1391,62 @@
         }
       }
       if (result.data && result.data.errors && result.data.errors.length) {
-        log("runAutoCut errors: " + result.data.errors.length);
+        log("runAutoRazor errors: " + result.data.errors.length);
       }
-      if (!result.ok) throw new Error(result.message || "runAutoCut failed");
+      if (!result.ok) throw new Error(result.message || "runAutoRazor failed");
+      setProgress(55, "Performing cuts...", "active");
+      // Stage 5 — alternating Delete/Keep from first-section classifier
+      var delParams = {
+        perTrackRanges: perTrackRanges,
+        enabledTracks: enabled,
+        marginBeforeSec: rangesFromValidate ? 0 : Math.max(0, numInput("marginBeforeMs", 80) / 1000),
+        marginAfterSec: rangesFromValidate ? 0 : Math.max(0, numInput("marginAfterMs", 80) / 1000),
+        minSilenceSec: Math.max(0.05, numInput("minSilenceMs", 350) / 1000),
+        minDeleteSec: 0.02,
+        rangesFromValidate: !!rangesFromValidate,
+        cutMode: "alternatingDelete"
+      };
+      log("Stage 5: executeAlternatingSectionPlan…");
+      var delRaw = await evalHost(
+        'executeAlternatingSectionPlan("' + esc(JSON.stringify(delParams)) + '")',
+        TIMEOUT_HEAVY_MS
+      );
+      var delResult = parseHost(delRaw);
+      if (delResult.timeout) throw new Error(delResult.message || "executeAlternatingSectionPlan timed out");
+      if (hostMissingFn(delRaw, "executeAlternatingSectionPlan")) {
+        throw new Error("Host missing executeAlternatingSectionPlan — reload the Mazari AutoCut CEP panel.");
+      }
+      log(delResult.message || "executeAlternatingSectionPlan finished");
+      if (delResult.data && delResult.data.postCutRestoreMessage) {
+        log(delResult.data.postCutRestoreMessage);
+      }
+      if (delResult.data && delResult.data.trackSummaries) {
+        for (i = 0; i < delResult.data.trackSummaries.length; i++) {
+          var ds = delResult.data.trackSummaries[i];
+          log(
+            (ds.trackName || ("A" + (ds.trackIndex + 1))) +
+            " first=" + (ds.firstKind || "?") +
+            " sections=" + (ds.sectionsTotal != null ? ds.sectionsTotal : "?") +
+            " delete=" + (ds.regionsCut || 0) + "/" + (ds.regionsTotal || 0) +
+            " lifted=" + (ds.clipsLifted || 0) +
+            " group=" + ((ds.linkedLabels && ds.linkedLabels.length) ? ds.linkedLabels.join("+") : "(solo)")
+          );
+          if (ds.errors && ds.errors.length) {
+            for (j = 0; j < ds.errors.length; j++) log("  ERR " + String(ds.errors[j]));
+          } else if (ds.error) {
+            log("  ERR " + String(ds.error));
+          }
+        }
+      }
+      if (delResult.data && delResult.data.errors && delResult.data.errors.length) {
+        log("executeAlternatingSectionPlan errors: " + delResult.data.errors.length);
+      }
+      if (!delResult.ok) throw new Error(delResult.message || "executeAlternatingSectionPlan failed");
       setProgress(95, "Restoring track locks & sync locks...", "active");
       await yieldUi(30);
       setProgress(100, "Auto-Cut complete", "done");
       setStatus("ok", "Auto-Cut complete");
-      log("Revert (Undo) and Done enabled · activeBackupId=" + activeBackupId);
+      log("Stages 3–5 OK · Revert/Done enabled · activeBackupId=" + activeBackupId);
       setActionButtons({ cut: hasAnyRanges(perTrackRanges), revert: true, done: true });
       playNotificationSound("success");
     } catch (e) {
@@ -1277,6 +1458,64 @@
     } finally {
       if (btnCut) btnCut.disabled = !hasAnyRanges(perTrackRanges);
     }
+  }
+  /** Client-side preview of Stage 5 first-section classifier (host rebuilds authoritatively). */
+  function classifyFirstSection(silenceRanges, seqDur) {
+    var plan = buildAlternatingPlan(silenceRanges, seqDur);
+    return plan.firstKind;
+  }
+  function buildAlternatingPlan(silenceRanges, seqDur) {
+    var ranges = (silenceRanges || []).slice().sort(function (a, b) { return a.start - b.start; });
+    var dur = Number(seqDur) || 0;
+    var tol = 0.02;
+    var points = [0], i, t, sections = [];
+    for (i = 0; i < ranges.length; i++) {
+      if (!ranges[i]) continue;
+      t = Number(ranges[i].start);
+      if (!isNaN(t) && t > tol && (dur <= 0 || t < dur - tol)) points.push(t);
+      t = Number(ranges[i].end);
+      if (!isNaN(t) && t > tol && (dur <= 0 || t < dur - tol)) points.push(t);
+    }
+    points.sort(function (a, b) { return a - b; });
+    var uniq = [points[0]];
+    for (i = 1; i < points.length; i++) {
+      if (Math.abs(points[i] - uniq[uniq.length - 1]) > 0.001) uniq.push(points[i]);
+    }
+    if (dur > 0) {
+      if (Math.abs(uniq[uniq.length - 1] - dur) > 0.001) uniq.push(dur);
+      else uniq[uniq.length - 1] = dur;
+    }
+    function isSilence(a, b) {
+      var mid = (a + b) * 0.5, r;
+      for (r = 0; r < ranges.length; r++) {
+        if (!ranges[r]) continue;
+        if (mid >= ranges[r].start - tol && mid <= ranges[r].end + tol) return true;
+      }
+      return false;
+    }
+    if (uniq.length < 2) {
+      var kind0 = isSilence(0, dur > 0 ? dur : 0.001) ? "silence" : "speech";
+      return {
+        firstKind: kind0,
+        sections: [{ index: 0, start: 0, end: dur, kind: kind0, action: kind0 === "silence" ? "Delete" : "Keep" }],
+        deleteCount: kind0 === "silence" ? 1 : 0,
+        keepCount: kind0 === "silence" ? 0 : 1
+      };
+    }
+    for (i = 0; i < uniq.length - 1; i++) {
+      if (!(uniq[i + 1] > uniq[i])) continue;
+      var kind = isSilence(uniq[i], uniq[i + 1]) ? "silence" : "speech";
+      sections.push({ index: sections.length, start: uniq[i], end: uniq[i + 1], kind: kind, action: "Keep" });
+    }
+    var firstKind = sections.length ? sections[0].kind : "speech";
+    var deleteCount = 0, keepCount = 0;
+    for (i = 0; i < sections.length; i++) {
+      if (firstKind === "silence") sections[i].action = (i % 2 === 0) ? "Delete" : "Keep";
+      else sections[i].action = (i % 2 === 0) ? "Keep" : "Delete";
+      if (sections[i].action === "Delete") deleteCount++;
+      else keepCount++;
+    }
+    return { firstKind: firstKind, sections: sections, deleteCount: deleteCount, keepCount: keepCount };
   }
   function hostMissingFn(rawStr, fnName) {
     var t = String(rawStr || "");

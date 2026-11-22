@@ -111,7 +111,7 @@ var TIMEOUT_STANDARD_MS = 120000;
 var TIMEOUT_HEAVY_MS = 600000; // 10 min — large multi-track backup restore/delete
 
 function isHeavyScript(script) {
-  return /(?:^|[^\w])(?:runAutoCut|revertAutoCut|discardRevertSnapshot|createRevertSnapshot|sweepOrphanBackups|getSequenceInfo)\s*\(/i.test(
+  return /(?:^|[^\w])(?:runAutoCut|runAutoRazor|executeAlternatingSectionPlan|revertAutoCut|discardRevertSnapshot|createRevertSnapshot|sweepOrphanBackups|getSequenceInfo|mazPrepareTrackForRender|mazExportTrackAudioWav|mazRestoreTrackMuteStates|mazCaptureTimelineState|mazRestoreTimelineState|prepareTrackForRender|exportTrackAudioWav|restoreTrackMuteStates)\s*\(/i.test(
     String(script || "")
   );
 }
@@ -277,6 +277,18 @@ contextBridge.exposeInMainWorld("premiereBridge", {
   getAppRoot: function () { return appRoot; },
   resolveFfmpeg: function () { return ipcRenderer.invoke("ffmpeg:resolve"); },
   getVersion: function () { return ipcRenderer.invoke("app:getVersion"); },
+  loadUiSettings: function () {
+    return ipcRenderer.invoke("settings:load");
+  },
+  saveUiSettings: function (data) {
+    return ipcRenderer.invoke("settings:save", data || {});
+  },
+  allocValidatePaths: function (trackIndex) {
+    return ipcRenderer.invoke("temp:allocValidatePaths", trackIndex);
+  },
+  unlinkTemp: function (filePath) {
+    return ipcRenderer.invoke("temp:unlinkQuiet", filePath);
+  },
   onProgress: function (cb) {
     var handler = function (_e, data) {
       try { cb(data); } catch (_) {}

@@ -206,8 +206,10 @@ button:disabled { opacity: 0.45; cursor: default; filter: none; }
   border: 1px solid var(--border);
   color: var(--text);
   border-radius: 3px;
-  padding: 4px 6px;
+  padding: 2px 4px;
   font: inherit;
+  font-size: 11px;
+  line-height: 1.2;
 }
 
 .seq-meta { font-size: 11px; line-height: 1.4; }
@@ -216,62 +218,113 @@ button:disabled { opacity: 0.45; cursor: default; filter: none; }
 .track-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  max-height: 38%;
+  gap: 3px;
+  max-height: 42%;
   overflow: auto;
 }
 
 .track-card {
   border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg-elevated);
-  padding: 7px 8px;
-}
-
-.track-card-top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-bottom: 4px;
-}
-
-.track-card h3 {
-  margin: 0;
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.badge {
-  display: inline-block;
-  padding: 1px 6px;
   border-radius: 3px;
-  border: 1px solid var(--border);
-  background: #1f1f1f;
-  font-family: Consolas, "Courier New", monospace;
-  font-size: 10px;
-  color: var(--text);
+  background: var(--bg-elevated);
+  padding: 3px 6px;
 }
 
-.track-card-controls {
+.track-card-row {
   display: grid;
-  grid-template-columns: minmax(72px, 0.9fr) 1fr 90px;
-  gap: 6px;
+  grid-template-columns: minmax(52px, 0.7fr) minmax(72px, 1fr) 58px 28px;
+  gap: 4px 6px;
   align-items: end;
 }
 
-.track-card-controls label {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 10px;
-  color: var(--muted);
+.track-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.2;
+  padding-bottom: 1px;
 }
 
-.track-card .meta {
-  margin: 4px 0 0;
-  font-size: 11px;
+.track-id input[type="checkbox"] {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  flex: 0 0 auto;
+}
+
+.track-id strong {
+  font-size: 12px;
+  letter-spacing: 0.01em;
+}
+
+.track-ctrl {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 0;
+  font-size: 9px;
   color: var(--muted);
+  min-width: 0;
+}
+
+.track-count {
+  justify-self: end;
+  align-self: center;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 10px;
+  color: var(--muted);
+  min-width: 1.5em;
+  text-align: right;
+}
+
+.track-stream-hidden {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  border: 0 !important;
+}
+
+/* Legacy selectors kept harmless if older markup appears */
+.track-card-top,
+.track-card-controls,
+.track-card .meta,
+.badge {
+  display: none;
+}
+
+.log-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+
+.log-section:not(.is-collapsed) {
+  flex: 1;
+}
+
+.log-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+  opacity: 1;
+  transition: opacity 0.18s ease;
+}
+
+.log-section.is-collapsed .log-panel {
+  display: none;
+  flex: 0;
+  opacity: 0;
 }
 
 .log {
@@ -288,4 +341,35 @@ button:disabled { opacity: 0.45; cursor: default; filter: none; }
   font-size: 11px;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.log-toggle {
+  align-self: stretch;
+  margin: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.log-toggle:hover {
+  border-color: #5a5a5a;
+  background: #383838;
+}
+
+.log-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.log-toggle[aria-expanded="true"] {
+  border-color: #4a628a;
+  color: #dce6f7;
 }

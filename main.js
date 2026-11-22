@@ -3,6 +3,7 @@
 const { app, BrowserWindow, ipcMain, shell } = require("electron");
 const path = require("path");
 const fs = require("fs");
+const os = require("os");
 const { spawn } = require("child_process");
 const { evalScriptRemote, readProgress, ensureDirs, PROGRESS_FILE } = require("./lib/rpcClient");
 
@@ -211,6 +212,111 @@ ipcMain.handle("premiere:evalScript", async (_e, payload) => {
 ipcMain.handle("app:getRoot", () => appRoot());
 ipcMain.handle("app:getVersion", () => app.getVersion());
 ipcMain.handle("ffmpeg:resolve", () => resolveFfmpeg());
+
+/** Persistent UI settings — survives full PC reboot (userData + CEP mirror). */
+function settingsPaths() {
+  const primary = path.join(app.getPath("userData"), "ui-settings.json");
+  const cepExt = path.join(
+    app.getPath("appData"),
+    "Adobe",
+    "CEP",
+    "extensions",
+    "com.mazari.autocut",
+    "ui-settings.json"
+  );
+  return { primary: primary, cepMirror: cepExt };
+}
+
+function readJsonFileQuiet(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, "utf8");
+    if (!raw || !String(raw).trim()) return null;
+    const parsed = JSON.parse(String(raw));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeJsonAtomic(filePath, data) {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const tmp = filePath + ".tmp";
+  const body = JSON.stringify(data, null, 2);
+  fs.writeFileSync(tmp, body, "utf8");
+  try {
+    fs.renameSync(tmp, filePath);
+  } catch (_) {
+    // Windows: replace if rename fails across volumes / existing file.
+    try { fs.writeFileSync(filePath, body, "utf8"); } catch (_2) {}
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_3) {}
+  }
+  return filePath;
+}
+
+ipcMain.handle("settings:load", () => {
+  const paths = settingsPaths();
+  const fromPrimary = readJsonFileQuiet(paths.primary);
+  const fromMirror = readJsonFileQuiet(paths.cepMirror);
+  const data = fromPrimary || fromMirror || null;
+  return {
+    ok: true,
+    data: data,
+    path: fromPrimary ? paths.primary : (fromMirror ? paths.cepMirror : paths.primary),
+    primaryPath: paths.primary,
+    cepMirrorPath: paths.cepMirror,
+    source: fromPrimary ? "userData" : (fromMirror ? "cepMirror" : "defaults")
+  };
+});
+
+ipcMain.handle("settings:save", (_e, payload) => {
+  const paths = settingsPaths();
+  const data = payload && typeof payload === "object" ? payload : {};
+  data.version = Number(data.version) || 1;
+  data.updatedAt = new Date().toISOString();
+  const written = [];
+  try {
+    writeJsonAtomic(paths.primary, data);
+    written.push(paths.primary);
+  } catch (e1) {
+    return {
+      ok: false,
+      message: String(e1 && e1.message ? e1.message : e1),
+      primaryPath: paths.primary,
+      cepMirrorPath: paths.cepMirror
+    };
+  }
+  // Best-effort mirror beside CEP extension so settings survive across Standalone + CEP tree.
+  try {
+    writeJsonAtomic(paths.cepMirror, data);
+    written.push(paths.cepMirror);
+  } catch (_) {}
+  return {
+    ok: true,
+    path: paths.primary,
+    primaryPath: paths.primary,
+    cepMirrorPath: paths.cepMirror,
+    written: written
+  };
+});
+ipcMain.handle("temp:allocValidatePaths", (_e, trackIndex) => {
+  const id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+  const ti = Number(trackIndex);
+  const tag = (!isNaN(ti) && ti >= 0) ? ("A" + (ti + 1) + "-") : "";
+  const raw = path.join(os.tmpdir(), "mazari_raw_render_" + tag + id + ".wav");
+  const mono = path.join(os.tmpdir(), "mazari_mono_" + tag + id + ".wav");
+  return { id: id, rawPath: raw, monoPath: mono, tempDir: os.tmpdir() };
+});
+ipcMain.handle("temp:unlinkQuiet", (_e, filePath) => {
+  try {
+    if (filePath && fs.existsSync(String(filePath))) {
+      fs.unlinkSync(String(filePath));
+      return true;
+    }
+  } catch (_) {}
+  return false;
+});
 
 // Sync spawn so renderer can attach .stdout/.stderr listeners in the same tick (Node ChildProcess API).
 ipcMain.on("proc:spawn-sync", (event, cmd, args, opts) => {

@@ -27,7 +27,7 @@
 
     <div class="toolbar">
       <button id="btnRefresh" type="button">Refresh Sequence</button>
-      <button id="btnAnalyze" type="button">Analyze</button>
+      <button id="btnAnalyze" type="button">Validate</button>
       <button id="btnCut" type="button" disabled>Run Auto-Cut</button>
       <button id="btnRevert" type="button" class="btn-revert" disabled title="Restore timeline to the state before the last Auto-Cut">Revert (Undo)</button>
       <button id="btnDone" type="button" class="btn-done" disabled title="Finalize Auto-Cut and remove the backup sequence">Done</button>
@@ -50,7 +50,13 @@
 
     <div id="seqMeta" class="seq-meta muted">No sequence loaded.</div>
     <div id="trackList" class="track-list"></div>
-    <pre id="log" class="log" aria-live="polite"></pre>
+
+    <section id="logSection" class="log-section is-collapsed" data-log-open="false">
+      <div id="logPanel" class="log-panel" hidden aria-hidden="true">
+        <pre id="log" class="log" aria-live="polite"></pre>
+      </div>
+      <button id="btnToggleLog" type="button" class="log-toggle" aria-expanded="false" aria-controls="logPanel" title="Show or hide the activity log">Log</button>
+    </section>
   </main>
 
   <script src="app.js"></script>

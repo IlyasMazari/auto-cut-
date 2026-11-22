@@ -365,8 +365,57 @@ function mazFindVideoByMediaOverlap(seq, aClip) {
 function mazFindAudioByMediaOverlap(seq, aClip, excludeTrackIdx) {
   return mazFindTracksByMediaOverlap(seq, aClip, "audio", excludeTrackIdx);
 }
-function mazCharGroup(seq, trackIdx) {
+/**
+ * Tier-2 sibling match: same mediaPath/projectItem AND identical start/end ticks
+ * (strict multi-channel pair, e.g. dual-mono A5+A6). Avoids heuristic overlap expansion.
+ */
+function mazFindTracksByExactMediaBounds(seq, aClip, kind, excludeTrackIdx) {
+  var map = {};
+  if (!seq || !aClip) return mazKeys(map);
+  var aStartTk = mazTicksOf(aClip.start), aEndTk = mazTicksOf(aClip.end);
+  if (aStartTk === null || aEndTk === null) return mazKeys(map);
+  var aPiNode = mazProjectItemNodeId(aClip);
+  var aPath = mazNormPath(mazPath(aClip));
+  if (!aPiNode && !aPath) return mazKeys(map);
+  var n = mazNumTracks(seq, kind), ti, ci, tr, other;
+  var skip = excludeTrackIdx !== undefined && excludeTrackIdx !== null ? Number(excludeTrackIdx) : NaN;
+  for (ti = 0; ti < n; ti++) {
+    if (!isNaN(skip) && ti === skip) continue;
+    tr = mazDom(seq, kind, ti); if (!tr || !tr.clips) continue;
+    for (ci = 0; ci < tr.clips.numItems; ci++) {
+      try {
+        other = tr.clips[ci]; if (!other) continue;
+        var sameSource = false;
+        if (aPiNode) {
+          var oPiNode = mazProjectItemNodeId(other);
+          if (oPiNode && oPiNode === aPiNode) sameSource = true;
+        }
+        if (!sameSource && aPath) {
+          var oPath = mazNormPath(mazPath(other));
+          if (oPath && oPath === aPath) sameSource = true;
+        }
+        if (!sameSource) continue;
+        var oStartTk = mazTicksOf(other.start), oEndTk = mazTicksOf(other.end);
+        if (oStartTk === null || oEndTk === null) continue;
+        if (oStartTk === aStartTk && oEndTk === aEndTk) map[ti] = true;
+      } catch (e) {}
+    }
+  }
+  return mazKeys(map);
+}
+/**
+ * Resolve character/track group for an audio track.
+ * opts.restrictAudio — when set (typically enabledTracks), never pull unrequested
+ *   audio siblings (e.g. A5 when only A6 is selected). Video links still expand.
+ * opts.firstClipOnly — stop after the first valid seed clip (faster for cut paths).
+ */
+function mazCharGroup(seq, trackIdx, opts) {
   var aMap = {}, vMap = {}, ti = Number(trackIdx), method = "none";
+  var restrictAudio = null, firstClipOnly = false;
+  if (opts) {
+    if (opts.restrictAudio && opts.restrictAudio.length) restrictAudio = opts.restrictAudio;
+    if (opts.firstClipOnly) firstClipOnly = true;
+  }
   aMap[ti] = true;
   try {
     var tr = mazDom(seq, "audio", ti), c;
@@ -374,25 +423,99 @@ function mazCharGroup(seq, trackIdx) {
       var clip = tr.clips[c]; if (!clip) continue;
       var selfLoc = mazFindTrackForItem(seq, clip);
       if (!selfLoc || selfLoc.kind !== "audio" || Number(selfLoc.index) !== ti) continue;
-      // Tier 1: explicit Premiere links (autocut_ref autoCutCollectLinkedTrackSet parity)
+      // Tier 1: explicit Premiere links
       var linked = mazFindLinked(seq, clip), i;
       for (i = 0; i < linked.video.length; i++) vMap[linked.video[i]] = true;
-      for (i = 0; i < linked.audio.length; i++) aMap[linked.audio[i]] = true;
+      for (i = 0; i < linked.audio.length; i++) {
+        // Keep unselected dual-mono / game-audio siblings out of the cut group.
+        if (restrictAudio && Number(linked.audio[i]) !== ti && !mazInList(restrictAudio, linked.audio[i])) continue;
+        aMap[linked.audio[i]] = true;
+      }
       if (linked.video.length || linked.audio.length) method = "linked";
-      // Tier 2 video: if still no V, resolve by shared media + timeline overlap
+      // Tier 2 video: exact media + identical ticks when no linked V
       if (mazKeys(vMap).length === 0) {
-        var fallbackV = mazFindVideoByMediaOverlap(seq, clip), fi;
+        var fallbackV = mazFindTracksByExactMediaBounds(seq, clip, "video", null), fi;
         for (fi = 0; fi < fallbackV.length; fi++) vMap[fallbackV[fi]] = true;
         if (fallbackV.length) method = method === "linked" ? "linked+media" : "media";
       }
-      // Tier 2 audio: always include sibling A tracks from same source media + overlap
-      // so dual-mono / stereo pairs form full V+A+A bundles (e.g. V3+A1+A2).
-      var fallbackA = mazFindAudioByMediaOverlap(seq, clip, ti), ai;
-      for (ai = 0; ai < fallbackA.length; ai++) aMap[fallbackA[ai]] = true;
-      if (fallbackA.length) method = method === "none" ? "media" : (method.indexOf("media") >= 0 ? method : method + "+media");
+      // Tier 2 audio: exact multi-channel siblings only when unrestricted or also enabled
+      var fallbackA = mazFindTracksByExactMediaBounds(seq, clip, "audio", ti), ai, addedA = false;
+      for (ai = 0; ai < fallbackA.length; ai++) {
+        if (restrictAudio && !mazInList(restrictAudio, fallbackA[ai])) continue;
+        aMap[fallbackA[ai]] = true;
+        addedA = true;
+      }
+      if (addedA) method = method === "none" ? "media" : (method.indexOf("media") >= 0 ? method : method + "+media");
+      if (firstClipOnly) break;
     }
   } catch (e) {}
   return { audio: mazKeys(aMap), video: mazKeys(vMap), method: method };
+}
+/**
+ * Prefer a frozen Stage-4 group; otherwise compute with enabled-track audio scope.
+ * Prevents Stage-5 post-razor link expansion (e.g. V1+A6 → V1+A5+A6).
+ */
+function mazPickCharGroup(seq, trackIdx, enabled, frozenGroups) {
+  var key = String(trackIdx), fg = null;
+  if (frozenGroups) {
+    try { fg = frozenGroups[key] || frozenGroups[trackIdx] || null; } catch (e) { fg = null; }
+  }
+  if (fg && fg.audio && fg.audio.length) {
+    var a = [], v = [], i;
+    for (i = 0; i < fg.audio.length; i++) a.push(Number(fg.audio[i]));
+    if (fg.video) for (i = 0; i < fg.video.length; i++) v.push(Number(fg.video[i]));
+    return { audio: a, video: v, method: fg.method ? String(fg.method) : "frozen" };
+  }
+  return mazCharGroup(seq, trackIdx, { restrictAudio: enabled, firstClipOnly: true });
+}
+/**
+ * Cut/validate track keys: when enabledTracks is non-empty, ONLY those tracks
+ * (never stale perTrackRanges keys from prior runs / unchecked tracks).
+ */
+function mazResolveCutTrackKeys(perTrack, enabled) {
+  var trackKeys = {}, key, ei;
+  if (enabled && enabled.length) {
+    for (ei = 0; ei < enabled.length; ei++) trackKeys[Number(enabled[ei])] = true;
+    return mazKeys(trackKeys);
+  }
+  for (key in perTrack) {
+    if (perTrack.hasOwnProperty(key) && String(Number(key)) === String(key)) trackKeys[Number(key)] = true;
+  }
+  return mazKeys(trackKeys);
+}
+function mazReadMuted(dom) {
+  try { if (dom && typeof dom.isMuted === "function") return !!dom.isMuted(); } catch (e) {}
+  try { if (dom && dom.mute !== undefined && dom.mute !== null) return !!dom.mute; } catch (e2) {}
+  return false;
+}
+function mazSetMuted(dom, muted) {
+  try {
+    if (dom && typeof dom.setMute === "function") {
+      dom.setMute(muted ? 1 : 0);
+      return true;
+    }
+  } catch (e) {}
+  try {
+    if (dom) {
+      dom.mute = !!muted;
+      return true;
+    }
+  } catch (e2) {}
+  return false;
+}
+/** QE solo read — null when unreadable (caller leaves untouched on restore). */
+function mazReadSolo(qe) {
+  try { if (qe && typeof qe.getSolo === "function") return !!qe.getSolo(); } catch (e0) {}
+  try { if (qe && typeof qe.isSolo === "function") return !!qe.isSolo(); } catch (e1) {}
+  try { if (qe && qe.solo !== undefined && qe.solo !== null) return !!qe.solo; } catch (e2) {}
+  return null;
+}
+function mazSetSolo(qe, on) {
+  var ok = false, v = on ? true : false;
+  if (!qe) return false;
+  try { if (typeof qe.setSolo === "function") { qe.setSolo(v); ok = true; } } catch (e1) {}
+  try { qe.solo = v; ok = true; } catch (e2) {}
+  return ok;
 }
 function mazTc(seconds, fps) {
   if (!fps || fps <= 0 || isNaN(fps)) fps = 25;
@@ -497,11 +620,14 @@ function mazSnapHeaders(seq, qeSeq) {
       // Unreadable Sync Lock APIs default to ON (Premiere native). Only explicit false/0 → OFF.
       var syncRead = mazReadSyncExplicit(qe, dom);
       var wasSyncLocked = (syncRead === false) ? false : true;
+      var soloRead = mazReadSolo(qe);
       snap[k].push({
         index: i,
         wasLocked: wasLocked,
         wasSyncLocked: wasSyncLocked,
         locked: wasLocked,
+        muted: mazReadMuted(dom),
+        solo: soloRead,
         targeted: mazReadTargeted(dom) === true,
         syncLock: wasSyncLocked
       });
@@ -529,6 +655,8 @@ function mazRestoreHeaders(seq, qeSeq, snap) {
       var dom = mazDom(seq, k, e.index), qe = mazQe(qeSeq, k, e.index);
       mazSetLocked(dom, qe, e.wasLocked === true || e.locked === true);
       mazSetTargeted(dom, e.targeted === true);
+      if (e.muted !== undefined && e.muted !== null) mazSetMuted(dom, !!e.muted);
+      if (e.solo !== undefined && e.solo !== null) mazSetSolo(qe, !!e.solo);
       // Default ON when snapshot missing/unreadable (same as snap)
       var wasSyncLocked = true;
       if (e.wasSyncLocked === false || e.syncLock === false) wasSyncLocked = false;
@@ -588,13 +716,153 @@ function mazClearAllClipSelection(seq) {
   try { kind("video"); } catch (e) {}
   try { kind("audio"); } catch (e2) {}
 }
+/** Clear selection only on the given group tracks (faster than whole-sequence clear). */
+function mazClearGroupClipSelection(seq, audioIndices, videoIndices) {
+  if (!seq) return;
+  function clearKind(kind, indices) {
+    var i, ci, tr, clip;
+    for (i = 0; i < (indices || []).length; i++) {
+      tr = mazDom(seq, kind, indices[i]);
+      if (!tr || !tr.clips) continue;
+      for (ci = 0; ci < tr.clips.numItems; ci++) {
+        try {
+          clip = tr.clips[ci];
+          if (clip && typeof clip.setSelected === "function") clip.setSelected(false, true);
+        } catch (e) {}
+      }
+    }
+  }
+  try { clearKind("video", videoIndices); } catch (e) {}
+  try { clearKind("audio", audioIndices); } catch (e2) {}
+}
 /**
- * Re-link remaining V/A segments that share identical (start.ticks, end.ticks)
- * on the character group's tracks after razor/lift.
+ * Capture pre-cut clip-link relationships for a character group.
+ * Records which V/A clips are linked (ticks, media, track sets) so post-razor
+ * Keep segments can be re-linked after Stage 4/5.
+ */
+function mazCaptureClipLinkMap(seq, audioIndices, videoIndices) {
+  var map = {
+    audioTracks: (audioIndices || []).slice(0),
+    videoTracks: (videoIndices || []).slice(0),
+    wasLinked: false,
+    entries: [],
+    entryCount: 0
+  };
+  if (!seq) return map;
+  var seen = {}, i, ci, tr, clip, linked, st, et, key, entry, li, aTracks, vTracks;
+  function pushEntry(seedKind, seedTrack, seedClip) {
+    if (!seedClip || !mazClipHasLinks(seedClip)) return;
+    st = mazTicksOf(seedClip.start);
+    et = mazTicksOf(seedClip.end);
+    if (st === null || et === null) return;
+    linked = mazFindLinked(seq, seedClip);
+    aTracks = [];
+    vTracks = [];
+    if (seedKind === "audio") aTracks.push(Number(seedTrack));
+    else vTracks.push(Number(seedTrack));
+    for (li = 0; li < (linked.audio || []).length; li++) {
+      if (!mazInList(aTracks, linked.audio[li])) aTracks.push(Number(linked.audio[li]));
+    }
+    for (li = 0; li < (linked.video || []).length; li++) {
+      if (!mazInList(vTracks, linked.video[li])) vTracks.push(Number(linked.video[li]));
+    }
+    // Only keep entries that span both A and V (true A/V link groups).
+    if (!aTracks.length || !vTracks.length) return;
+    key = String(st) + "|" + String(et) + "|A" + aTracks.join(",") + "|V" + vTracks.join(",");
+    if (seen[key]) return;
+    seen[key] = true;
+    entry = {
+      startTicks: st,
+      endTicks: et,
+      startSec: mazSec(seedClip.start, NaN),
+      endSec: mazSec(seedClip.end, NaN),
+      audioTracks: aTracks,
+      videoTracks: vTracks,
+      mediaPath: mazNormPath(mazPath(seedClip)),
+      projectItemNodeId: mazProjectItemNodeId(seedClip) || ""
+    };
+    map.entries.push(entry);
+    map.wasLinked = true;
+  }
+  for (i = 0; i < (audioIndices || []).length; i++) {
+    tr = mazDom(seq, "audio", audioIndices[i]);
+    if (!tr || !tr.clips) continue;
+    for (ci = 0; ci < tr.clips.numItems; ci++) {
+      try {
+        clip = tr.clips[ci];
+        if (clip) pushEntry("audio", audioIndices[i], clip);
+      } catch (eA) {}
+    }
+  }
+  for (i = 0; i < (videoIndices || []).length; i++) {
+    tr = mazDom(seq, "video", videoIndices[i]);
+    if (!tr || !tr.clips) continue;
+    for (ci = 0; ci < tr.clips.numItems; ci++) {
+      try {
+        clip = tr.clips[ci];
+        if (clip) pushEntry("video", videoIndices[i], clip);
+      } catch (eV) {}
+    }
+  }
+  if (!map.wasLinked) {
+    map.wasLinked = mazGroupWasLinked(seq, { audio: map.audioTracks, video: map.videoTracks });
+  }
+  map.entryCount = map.entries.length;
+  return map;
+}
+/** True when this character group should keep A/V links across razor/delete. */
+function mazShouldPreserveLinks(linkMap, group) {
+  if (linkMap && linkMap.wasLinked) return true;
+  if (group && group.method && String(group.method).indexOf("linked") >= 0) {
+    if (group.video && group.video.length && group.audio && group.audio.length) return true;
+  }
+  return false;
+}
+/**
+ * Fast probe: any unlinked audio AND unlinked video remain on the group tracks?
+ * When false, the safety relink can no-op without building tick buckets.
+ */
+function mazGroupHasUnlinkedPairCandidate(seq, audioIndices, videoIndices) {
+  var hasA = false, hasV = false, i, ci, tr, clip;
+  if (!seq) return false;
+  for (i = 0; i < (audioIndices || []).length && !hasA; i++) {
+    tr = mazDom(seq, "audio", audioIndices[i]);
+    if (!tr || !tr.clips) continue;
+    for (ci = 0; ci < tr.clips.numItems; ci++) {
+      try {
+        clip = tr.clips[ci];
+        if (clip && !mazClipHasLinks(clip)) { hasA = true; break; }
+      } catch (eA) {}
+    }
+  }
+  if (!hasA) return false;
+  for (i = 0; i < (videoIndices || []).length && !hasV; i++) {
+    tr = mazDom(seq, "video", videoIndices[i]);
+    if (!tr || !tr.clips) continue;
+    for (ci = 0; ci < tr.clips.numItems; ci++) {
+      try {
+        clip = tr.clips[ci];
+        if (clip && !mazClipHasLinks(clip)) { hasV = true; break; }
+      } catch (eV) {}
+    }
+  }
+  return hasA && hasV;
+}
+/**
+ * Link V/A segments that share identical (start.ticks, end.ticks).
+ * Used for:
+ *   1) pre-cut / pre-delete ensure-linked pass (only when unlinked pairs exist)
+ *   2) post-op fast safety pass (early-outs when everything already linked)
+ * Skips already-linked clips. Collects all matching unlinked buckets first, then
+ * links them in one pass (clear once / deselect per bucket — no full-group
+ * re-scan between pairs).
  */
 function mazRelinkMatchingSegments(seq, audioIndices, videoIndices) {
   if (!seq) return 0;
-  var buckets = {}, key, linkedCount = 0;
+  if (!audioIndices || !audioIndices.length || !videoIndices || !videoIndices.length) return 0;
+  // Fast path: nothing to do if every clip is already linked (or no V/A pair left).
+  if (!mazGroupHasUnlinkedPairCandidate(seq, audioIndices, videoIndices)) return 0;
+  var buckets = {}, key, linkedCount = 0, work = [], wi;
   function collect(kind, indices) {
     var i, ci, tr, clip, st, et, bkey;
     for (i = 0; i < (indices || []).length; i++) {
@@ -604,6 +872,7 @@ function mazRelinkMatchingSegments(seq, audioIndices, videoIndices) {
         try {
           clip = tr.clips[ci];
           if (!clip) continue;
+          if (mazClipHasLinks(clip)) continue;
           st = mazTicksOf(clip.start);
           et = mazTicksOf(clip.end);
           if (st === null || et === null) continue;
@@ -618,27 +887,133 @@ function mazRelinkMatchingSegments(seq, audioIndices, videoIndices) {
   collect("audio", audioIndices);
   for (key in buckets) {
     if (!buckets.hasOwnProperty(key)) continue;
-    var bucket = buckets[key];
-    if (!bucket.video.length || !bucket.audio.length) continue;
+    if (!buckets[key].video.length || !buckets[key].audio.length) continue;
+    work.push(buckets[key]);
+  }
+  if (!work.length) return 0;
+  try { mazClearGroupClipSelection(seq, audioIndices, videoIndices); } catch (e0) {}
+  for (wi = 0; wi < work.length; wi++) {
     try {
-      mazClearAllClipSelection(seq);
-      var si, clip;
+      var bucket = work[wi], si, clip, selected = 0;
       for (si = 0; si < bucket.video.length; si++) {
         clip = bucket.video[si];
-        if (clip && typeof clip.setSelected === "function") clip.setSelected(true, true);
+        if (clip && typeof clip.setSelected === "function") {
+          clip.setSelected(true, true);
+          selected++;
+        }
       }
       for (si = 0; si < bucket.audio.length; si++) {
         clip = bucket.audio[si];
-        if (clip && typeof clip.setSelected === "function") clip.setSelected(true, true);
+        if (clip && typeof clip.setSelected === "function") {
+          clip.setSelected(true, true);
+          selected++;
+        }
       }
-      if (typeof seq.linkSelection === "function") {
+      if (selected >= 2 && typeof seq.linkSelection === "function") {
         seq.linkSelection();
         linkedCount++;
       }
+      // Deselect only this bucket (avoid full-group clear between pairs).
+      for (si = 0; si < bucket.video.length; si++) {
+        clip = bucket.video[si];
+        if (clip && typeof clip.setSelected === "function") clip.setSelected(false, true);
+      }
+      for (si = 0; si < bucket.audio.length; si++) {
+        clip = bucket.audio[si];
+        if (clip && typeof clip.setSelected === "function") clip.setSelected(false, true);
+      }
     } catch (linkErr) {}
   }
-  try { mazClearAllClipSelection(seq); } catch (e2) {}
+  try { mazClearGroupClipSelection(seq, audioIndices, videoIndices); } catch (e2) {}
   return linkedCount;
+}
+/**
+ * Ensure the character group's current V/A clips are linked BEFORE razor/delete
+ * so Premiere can keep sections linked naturally during the edit.
+ * When capture already found real A/V links (entryCount>0) and no unlinked
+ * leftovers remain, returns 0 without any selection thrash.
+ */
+function mazEnsureGroupPrelinked(seq, linkMap, group) {
+  if (!mazShouldPreserveLinks(linkMap, group)) return 0;
+  var aTracks = (linkMap && linkMap.audioTracks && linkMap.audioTracks.length)
+    ? linkMap.audioTracks
+    : ((group && group.audio) ? group.audio : []);
+  var vTracks = (linkMap && linkMap.videoTracks && linkMap.videoTracks.length)
+    ? linkMap.videoTracks
+    : ((group && group.video) ? group.video : []);
+  if (!aTracks.length || !vTracks.length) return 0;
+  if (linkMap) linkMap.wasLinked = true;
+  // Already linked at capture and still linked → do not one-by-one reselect.
+  if (linkMap && linkMap.entryCount > 0 &&
+      !mazGroupHasUnlinkedPairCandidate(seq, aTracks, vTracks)) {
+    linkMap.skippedPrelinkAlreadyLinked = true;
+    return 0;
+  }
+  return mazRelinkMatchingSegments(seq, aTracks, vTracks);
+}
+/**
+ * Safety-only relink for wasLinked groups.
+ * Skips maps marked skipSafetyRelink (linkedSelection preserved links during edit).
+ * Early-outs when already linked.
+ */
+function mazRestoreClipLinks(seq, linkMaps) {
+  var total = 0, i, map, aTracks, vTracks;
+  if (!seq || !linkMaps || !linkMaps.length) return 0;
+  for (i = 0; i < linkMaps.length; i++) {
+    map = linkMaps[i];
+    if (!map || !map.wasLinked) continue;
+    if (map.skipSafetyRelink) continue;
+    aTracks = map.audioTracks || [];
+    vTracks = map.videoTracks || [];
+    if (!aTracks.length || !vTracks.length) continue;
+    total += mazRelinkMatchingSegments(seq, aTracks, vTracks);
+  }
+  return total;
+}
+/**
+ * Shared post-edit cleanup: fast safety relink (only unlinked leftovers),
+ * clear selection, then restore mute/solo/lock/sync/target/linkedSelection.
+ * deferRelink=true skips the safety pass (used when linkedSelection kept
+ * wasLinked groups intact during Stage 4 razor — avoids safetyRelinked thrash).
+ */
+function mazPostEditRestoreState(seq, qeSeq, snap, linkMaps, restoreMeta, deferRelink) {
+  if (!restoreMeta) restoreMeta = {};
+  try { mazSetLinkedSel(false); } catch (lsOff) {}
+  try {
+    if (!deferRelink && seq && linkMaps && linkMaps.length) {
+      restoreMeta.relinkedSegments = mazRestoreClipLinks(seq, linkMaps);
+      restoreMeta.safetyRelink = true;
+    } else {
+      restoreMeta.relinkedSegments = 0;
+      if (deferRelink) {
+        restoreMeta.safetyRelink = false;
+        restoreMeta.safetyRelinkSkipped = true;
+      }
+    }
+  } catch (relinkErr) {
+    if (restoreMeta.relinkedSegments === undefined || restoreMeta.relinkedSegments === null) {
+      restoreMeta.relinkedSegments = 0;
+    }
+  }
+  try { if (seq) mazClearAllClipSelection(seq); } catch (clearErr) {}
+  try {
+    if (seq) {
+      try {
+        if (typeof app.enableQE === "function") app.enableQE();
+        if (typeof qe !== "undefined" && qe && qe.project && typeof qe.project.getActiveSequence === "function") {
+          var qeFresh = qe.project.getActiveSequence();
+          if (qeFresh) qeSeq = qeFresh;
+        }
+      } catch (qeRef) {}
+      mazRestoreHeaders(seq, qeSeq, snap);
+      restoreMeta.locks = true;
+      restoreMeta.syncLocks = true;
+      restoreMeta.mute = true;
+      restoreMeta.solo = true;
+      if (snap && snap.linkedSelection && snap.linkedSelection.known) restoreMeta.linkedSelection = true;
+    }
+  } catch (restoreErr) {}
+  return restoreMeta;
 }
 function mazIsolate(seq, qeSeq, audioIdx, videoIdx) {
   function kind(k, active) {
@@ -702,6 +1077,71 @@ function mazFindQeClips(qeSeq, startSec, endSec, audioIdx, videoIdx) {
     }
   }
   scan("audio", audioIdx); scan("video", videoIdx); return found;
+}
+/**
+ * Build a sorted-by-start clip index for group tracks once, then reuse across
+ * many alternating deletes (avoids O(sections × clips) full QE rescans).
+ */
+function mazBuildLiftClipIndex(qeSeq, audioIdx, videoIdx) {
+  var index = { audio: {}, video: {} };
+  function build(kind, indices) {
+    var i, ii, ti, track, n, item, is, ie, list;
+    for (i = 0; i < (indices || []).length; i++) {
+      ti = Number(indices[i]); if (isNaN(ti)) continue;
+      track = mazQe(qeSeq, kind, ti); if (!track) continue;
+      n = 0; try { n = track.numItems; } catch (e) { continue; }
+      list = [];
+      for (ii = 0; ii < n; ii++) {
+        try {
+          item = track.getItemAt(ii); if (!item || String(item.type) !== "Clip") continue;
+          is = mazSec(item.start, NaN); ie = mazSec(item.end, NaN);
+          if (isNaN(is) || isNaN(ie)) continue;
+          list.push({ item: item, start: is, end: ie, trackIndex: ti, kind: kind, alive: true });
+        } catch (e2) {}
+      }
+      list.sort(function (a, b) { return a.start - b.start; });
+      index[kind][ti] = list;
+    }
+  }
+  build("audio", audioIdx);
+  build("video", videoIdx);
+  return index;
+}
+function mazFindClipsInIndex(index, startSec, endSec, audioIdx, videoIdx) {
+  var found = [], tol = 0.05, lo = startSec - tol, hi = endSec + tol;
+  function scan(kind, indices) {
+    var i, ii, ti, list, ent;
+    for (i = 0; i < (indices || []).length; i++) {
+      ti = Number(indices[i]); if (isNaN(ti)) continue;
+      list = index && index[kind] ? index[kind][ti] : null;
+      if (!list) continue;
+      for (ii = 0; ii < list.length; ii++) {
+        ent = list[ii];
+        if (!ent || !ent.alive) continue;
+        // Sorted by start — past window end means later clips cannot fit inside [lo,hi]
+        if (ent.start > hi) break;
+        if (ent.start >= lo && ent.end <= hi) found.push(ent);
+      }
+    }
+  }
+  scan("audio", audioIdx);
+  scan("video", videoIdx);
+  return found;
+}
+function mazLiftWindowFromIndex(index, startSec, endSec, audioIdx, videoIdx) {
+  if (endSec <= startSec) return 0;
+  var clips = mazFindClipsInIndex(index, startSec, endSec, audioIdx, videoIdx), removed = 0, i;
+  clips.sort(function (a, b) { return (b.end !== a.end) ? (b.end - a.end) : (b.start - a.start); });
+  for (i = 0; i < clips.length; i++) {
+    try {
+      if (clips[i].item && typeof clips[i].item.remove === "function") {
+        try { clips[i].item.remove(false, false); } catch (r1) { try { clips[i].item.remove(); } catch (r2) {} }
+        clips[i].alive = false;
+        removed++;
+      }
+    } catch (e) {}
+  }
+  return removed;
 }
 function mazLiftWindow(qeSeq, startSec, endSec, audioIdx, videoIdx) {
   if (endSec <= startSec) return 0;
@@ -932,45 +1372,402 @@ function getSequenceInfo() {
   try {
     if (!app || !app.project) return mazJson(false, "No Premiere project open.");
     var seq = app.project.activeSequence; if (!seq) return mazJson(false, "No active sequence.");
-    var videoTracks = [], audioTracks = [], audioClips = [], ti, ci, tr, clip, vCount = mazNumTracks(seq, "video"), aCount = mazNumTracks(seq, "audio");
-    for (ti = 0; ti < vCount; ti++) { try { tr = seq.videoTracks[ti]; videoTracks.push({ index: ti, name: (tr && tr.name) ? String(tr.name) : ("V" + (ti + 1)), clipCount: tr && tr.clips ? tr.clips.numItems : 0 }); } catch (e) { videoTracks.push({ index: ti, name: "V" + (ti + 1), clipCount: 0 }); } }
-    for (ti = 0; ti < aCount; ti++) {
+    var qeSeq = null;
+    try { qeSeq = mazEnableQE(); } catch (qeErr) { qeSeq = null; }
+    var videoTracks = [], audioTracks = [], audioClips = [], videoClips = [], characterGroups = [];
+    var ti, ci, tr, clip, vCount = mazNumTracks(seq, "video"), aCount = mazNumTracks(seq, "audio");
+    for (ti = 0; ti < vCount; ti++) {
       try {
-        tr = seq.audioTracks[ti]; audioTracks.push({ index: ti, name: (tr && tr.name) ? String(tr.name) : ("A" + (ti + 1)), clipCount: tr && tr.clips ? tr.clips.numItems : 0 });
+        tr = seq.videoTracks[ti];
+        var vDom = mazDom(seq, "video", ti), vQe = mazQe(qeSeq, "video", ti);
+        var vSync = mazReadSyncExplicit(vQe, vDom);
+        videoTracks.push({
+          index: ti,
+          name: (tr && tr.name) ? String(tr.name) : ("V" + (ti + 1)),
+          clipCount: tr && tr.clips ? tr.clips.numItems : 0,
+          isMuted: false,
+          isLocked: mazReadLocked(vDom),
+          isTargeted: mazReadTargeted(vDom),
+          syncLock: vSync === null ? true : !!vSync
+        });
         if (!tr || !tr.clips) continue;
         for (ci = 0; ci < tr.clips.numItems; ci++) {
           clip = tr.clips[ci]; if (!clip) continue;
-          // Tier 1: getLinkedItems; Tier 2: media overlap for V (if empty) + sibling A always
+          var vLinked = mazFindLinked(seq, clip);
+          videoClips.push({
+            trackKind: "video",
+            trackIndex: ti,
+            trackName: "V" + (ti + 1),
+            clipIndex: ci,
+            name: clip.name ? String(clip.name) : "",
+            mediaPath: mazPath(clip),
+            nodeId: mazTrackItemNodeId(clip) || mazProjectItemNodeId(clip),
+            projectItemNodeId: mazProjectItemNodeId(clip),
+            startSeconds: mazSec(clip.start, 0),
+            endSeconds: mazSec(clip.end, 0),
+            startTicks: mazTicksOf(clip.start),
+            endTicks: mazTicksOf(clip.end),
+            inPointSeconds: mazSec(clip.inPoint, 0),
+            outPointSeconds: mazSec(clip.outPoint, 0),
+            linkedVideoTracks: vLinked.video.slice(0),
+            linkedAudioTracks: vLinked.audio.slice(0),
+            linkMethod: vLinked.method || "none"
+          });
+        }
+      } catch (e) {
+        videoTracks.push({ index: ti, name: "V" + (ti + 1), clipCount: 0, isMuted: false, isLocked: false, isTargeted: false, syncLock: true });
+      }
+    }
+    for (ti = 0; ti < aCount; ti++) {
+      try {
+        tr = seq.audioTracks[ti];
+        var aDom = mazDom(seq, "audio", ti), aQe = mazQe(qeSeq, "audio", ti);
+        var aSync = mazReadSyncExplicit(aQe, aDom);
+        audioTracks.push({
+          index: ti,
+          name: (tr && tr.name) ? String(tr.name) : ("A" + (ti + 1)),
+          clipCount: tr && tr.clips ? tr.clips.numItems : 0,
+          isMuted: mazReadMuted(aDom),
+          isLocked: mazReadLocked(aDom),
+          isTargeted: mazReadTargeted(aDom),
+          syncLock: aSync === null ? true : !!aSync
+        });
+        if (!tr || !tr.clips) continue;
+        for (ci = 0; ci < tr.clips.numItems; ci++) {
+          clip = tr.clips[ci]; if (!clip) continue;
           var linked = mazFindLinked(seq, clip);
-          var vTracks = linked.video.slice(0), aTracks = linked.audio.slice(0), gi, aSeen = {}, vSeen = {};
-          for (gi = 0; gi < aTracks.length; gi++) aSeen[aTracks[gi]] = true;
-          for (gi = 0; gi < vTracks.length; gi++) vSeen[vTracks[gi]] = true;
+          var aSeen = {}, vSeen = {}, gi;
+          for (gi = 0; gi < linked.audio.length; gi++) aSeen[linked.audio[gi]] = true;
+          for (gi = 0; gi < linked.video.length; gi++) vSeen[linked.video[gi]] = true;
           aSeen[ti] = true;
           if (mazKeys(vSeen).length === 0) {
-            var mediaV = mazFindVideoByMediaOverlap(seq, clip);
+            var mediaV = mazFindTracksByExactMediaBounds(seq, clip, "video", null);
             for (gi = 0; gi < mediaV.length; gi++) vSeen[mediaV[gi]] = true;
           }
-          var mediaA = mazFindAudioByMediaOverlap(seq, clip, ti);
+          var mediaA = mazFindTracksByExactMediaBounds(seq, clip, "audio", ti);
           for (gi = 0; gi < mediaA.length; gi++) aSeen[mediaA[gi]] = true;
           var probedStream = -1;
           try { probedStream = mazProbeClipAudioStreamIndex(clip); } catch (probeErr) { probedStream = -1; }
           audioClips.push({
-            trackIndex: ti, trackName: "A" + (ti + 1), clipIndex: ci,
-            name: clip.name ? String(clip.name) : "", mediaPath: mazPath(clip),
+            trackKind: "audio",
+            trackIndex: ti,
+            trackName: "A" + (ti + 1),
+            clipIndex: ci,
+            name: clip.name ? String(clip.name) : "",
+            mediaPath: mazPath(clip),
             nodeId: mazTrackItemNodeId(clip) || mazProjectItemNodeId(clip),
-            startSeconds: mazSec(clip.start, 0), endSeconds: mazSec(clip.end, 0),
-            inPointSeconds: mazSec(clip.inPoint, 0), outPointSeconds: mazSec(clip.outPoint, 0),
-            linkedVideoTracks: mazKeys(vSeen), linkedAudioTracks: mazKeys(aSeen),
+            projectItemNodeId: mazProjectItemNodeId(clip),
+            startSeconds: mazSec(clip.start, 0),
+            endSeconds: mazSec(clip.end, 0),
+            startTicks: mazTicksOf(clip.start),
+            endTicks: mazTicksOf(clip.end),
+            inPointSeconds: mazSec(clip.inPoint, 0),
+            outPointSeconds: mazSec(clip.outPoint, 0),
+            linkedVideoTracks: mazKeys(vSeen),
+            linkedAudioTracks: mazKeys(aSeen),
+            linkMethod: linked.method || "none",
             probedStreamIndex: probedStream,
             sourceAudioStreamIndex: probedStream >= 0 ? probedStream : 0
           });
         }
-      } catch (e) { audioTracks.push({ index: ti, name: "A" + (ti + 1), clipCount: 0 }); }
+      } catch (e) {
+        audioTracks.push({ index: ti, name: "A" + (ti + 1), clipCount: 0, isMuted: false, isLocked: false, isTargeted: false, syncLock: true });
+      }
     }
     mazAssignStreams(audioClips);
-    var inSec = 0, outSec = 0; try { inSec = mazSec(seq.getInPoint ? seq.getInPoint() : seq.inPoint, 0); outSec = mazSec(seq.getOutPoint ? seq.getOutPoint() : seq.outPoint, 0); } catch (e) {}
-    return mazJson(true, "sequence inspected", { sequenceName: String(seq.name || ""), sequenceID: String(seq.sequenceID || ""), fps: mazFps(seq), inPointSeconds: inSec, outPointSeconds: outSec, videoTracks: videoTracks, audioTracks: audioTracks, audioClips: audioClips });
+    for (ti = 0; ti < aCount; ti++) {
+      try {
+        var grp = mazCharGroup(seq, ti);
+        characterGroups.push({
+          trackIndex: ti,
+          trackName: "A" + (ti + 1),
+          audio: grp.audio.slice(0),
+          video: grp.video.slice(0),
+          method: grp.method || "none"
+        });
+      } catch (cgErr) {
+        characterGroups.push({ trackIndex: ti, trackName: "A" + (ti + 1), audio: [ti], video: [], method: "none" });
+      }
+    }
+    var inSec = 0, outSec = 0;
+    try { inSec = mazSec(seq.getInPoint ? seq.getInPoint() : seq.inPoint, 0); outSec = mazSec(seq.getOutPoint ? seq.getOutPoint() : seq.outPoint, 0); } catch (e) {}
+    return mazJson(true, "sequence inspected", {
+      sequenceName: String(seq.name || ""),
+      sequenceID: String(seq.sequenceID || ""),
+      fps: mazFps(seq),
+      durationSeconds: mazSeqDur(seq),
+      inPointSeconds: inSec,
+      outPointSeconds: outSec,
+      videoTracks: videoTracks,
+      audioTracks: audioTracks,
+      videoClips: videoClips,
+      audioClips: audioClips,
+      characterGroups: characterGroups,
+      inventoryVersion: 2
+    });
   } catch (e) { return mazJson(false, "getSequenceInfo failed: " + String(e)); }
+}
+/** Snapshot mute/lock/sync for all tracks; mute every audio track except selected. */
+function mazPrepareTrackForRender(paramsJson) {
+  var snap = null, seq = null, qeSeq = null;
+  try {
+    if (!app || !app.project || !app.project.activeSequence) return mazJson(false, "No active sequence.");
+    seq = app.project.activeSequence;
+    var params = {}, selected = -1;
+    try {
+      if (typeof paramsJson === "number") selected = paramsJson;
+      else if (typeof paramsJson === "string" && String(paramsJson).charAt(0) !== "{") selected = Number(paramsJson);
+      else {
+        params = mazParse(paramsJson);
+        selected = Number(params.trackIndex !== undefined ? params.trackIndex : params.selectedTrackIndex);
+      }
+    } catch (pErr) {
+      selected = Number(paramsJson);
+    }
+    if (isNaN(selected) || selected < 0) return mazJson(false, "selectedTrackIndex required.");
+    var aCount = mazNumTracks(seq, "audio");
+    if (selected >= aCount) return mazJson(false, "Track A" + (selected + 1) + " out of range.");
+    try { qeSeq = mazEnableQE(); } catch (qeErr) { qeSeq = null; }
+    snap = { audio: [], video: [], selectedTrackIndex: selected, linkedSelection: mazSnapLinked() };
+    var i, dom, qe, syncRead, soloRead;
+    for (i = 0; i < aCount; i++) {
+      dom = mazDom(seq, "audio", i);
+      qe = mazQe(qeSeq, "audio", i);
+      syncRead = mazReadSyncExplicit(qe, dom);
+      soloRead = mazReadSolo(qe);
+      snap.audio.push({
+        index: i,
+        muted: mazReadMuted(dom),
+        locked: mazReadLocked(dom),
+        solo: soloRead,
+        targeted: mazReadTargeted(dom),
+        syncLock: syncRead === null ? true : !!syncRead
+      });
+    }
+    var vCount = mazNumTracks(seq, "video");
+    for (i = 0; i < vCount; i++) {
+      dom = mazDom(seq, "video", i);
+      qe = mazQe(qeSeq, "video", i);
+      syncRead = mazReadSyncExplicit(qe, dom);
+      soloRead = mazReadSolo(qe);
+      snap.video.push({
+        index: i,
+        muted: mazReadMuted(dom),
+        locked: mazReadLocked(dom),
+        solo: soloRead,
+        targeted: mazReadTargeted(dom),
+        syncLock: syncRead === null ? true : !!syncRead
+      });
+    }
+    for (i = 0; i < aCount; i++) {
+      dom = mazDom(seq, "audio", i);
+      if (i === selected) mazSetMuted(dom, false);
+      else mazSetMuted(dom, true);
+    }
+    mazEmitProgress(20, "Muting tracks...");
+    return mazJson(true, "Track isolated for render.", {
+      selectedTrackIndex: selected,
+      selectedTrackName: "A" + (selected + 1),
+      snapshot: snap,
+      audioTrackCount: aCount
+    });
+  } catch (e) {
+    try { if (snap) mazRestoreTrackMuteStates(HostJSON.stringify({ snapshot: snap })); } catch (rErr) {}
+    return mazJson(false, "mazPrepareTrackForRender failed: " + String(e));
+  }
+}
+function mazFindWavExportPreset() {
+  var cands = [
+    "C:/Program Files/Adobe/Adobe Premiere Pro 2026/MediaIO/systempresets/3F3F3F3F_57415645/Waveform Audio 48kHz 16-bit.epr",
+    "C:/Program Files/Adobe/Adobe Premiere Pro 2025/MediaIO/systempresets/3F3F3F3F_57415645/Waveform Audio 48kHz 16-bit.epr",
+    "C:/Program Files/Adobe/Adobe Premiere Pro 2024/MediaIO/systempresets/3F3F3F3F_57415645/Waveform Audio 48kHz 16-bit.epr",
+    "C:/Program Files/Adobe/Adobe Premiere Pro 2023/MediaIO/systempresets/3F3F3F3F_57415645/Waveform Audio 48kHz 16-bit.epr",
+    "C:/Program Files/Adobe/Adobe Premiere Pro 2022/MediaIO/systempresets/3F3F3F3F_57415645/Waveform Audio 48kHz 16-bit.epr",
+    "C:/Program Files/Adobe/Adobe Premiere Pro 2021/MediaIO/systempresets/3F3F3F3F_57415645/Waveform Audio 48kHz 16-bit.epr"
+  ];
+  var i, f;
+  for (i = 0; i < cands.length; i++) {
+    try {
+      f = new File(cands[i]);
+      if (f && f.exists) return String(f.fsName || cands[i]);
+    } catch (e) {}
+  }
+  return "";
+}
+/** Export active sequence mix (after mute isolation) to WAV via exportAsMediaDirect. */
+function mazExportTrackAudioWav(paramsJson) {
+  try {
+    if (!app || !app.project || !app.project.activeSequence) return mazJson(false, "No active sequence.");
+    var seq = app.project.activeSequence;
+    var params = mazParse(paramsJson);
+    var outPath = params.outputPath ? String(params.outputPath) : (params.path ? String(params.path) : "");
+    if (!outPath) return mazJson(false, "outputPath required.");
+    var preset = params.presetPath ? String(params.presetPath) : mazFindWavExportPreset();
+    if (!preset) return mazJson(false, "Waveform Audio 48kHz 16-bit.epr preset not found.");
+    var workAreaType = 0;
+    if (params.workAreaType !== undefined && params.workAreaType !== null) {
+      workAreaType = Number(params.workAreaType);
+      if (isNaN(workAreaType)) workAreaType = 0;
+    }
+    mazEmitProgress(35, "Rendering audio in Premiere Pro...");
+    var ok = false, errMsg = "";
+    try {
+      if (typeof seq.exportAsMediaDirect !== "function") {
+        return mazJson(false, "sequence.exportAsMediaDirect unavailable.");
+      }
+      ok = !!seq.exportAsMediaDirect(outPath, preset, workAreaType);
+    } catch (ex) {
+      errMsg = String(ex);
+      ok = false;
+    }
+    var exists = false, size = 0;
+    try {
+      var f = new File(outPath);
+      exists = !!(f && f.exists);
+      if (exists && f.length !== undefined) size = Number(f.length) || 0;
+    } catch (fe) { exists = false; }
+    if (!exists) {
+      return mazJson(false, errMsg ? ("Export failed: " + errMsg) : ("Export produced no file at " + outPath), {
+        outputPath: outPath, presetPath: preset, workAreaType: workAreaType, ok: false
+      });
+    }
+    mazEmitProgress(50, "Transcoding render to mono...");
+    return mazJson(true, "Track audio exported.", {
+      outputPath: outPath,
+      presetPath: preset,
+      workAreaType: workAreaType,
+      bytes: size,
+      exportOk: ok,
+      sequenceName: String(seq.name || ""),
+      sequenceID: String(seq.sequenceID || ""),
+      durationSeconds: mazSeqDur(seq)
+    });
+  } catch (e) {
+    return mazJson(false, "mazExportTrackAudioWav failed: " + String(e));
+  }
+}
+/**
+ * Capture clean pre-analysis timeline state: mute/solo/lock/sync/target,
+ * linkedSelection, and per-track clip-link maps. Call BEFORE Validate mute isolation.
+ */
+function mazCaptureTimelineState() {
+  try {
+    if (!app || !app.project || !app.project.activeSequence) return mazJson(false, "No active sequence.");
+    var seq = app.project.activeSequence;
+    var qeSeq = null;
+    try { qeSeq = mazEnableQE(); } catch (qeErr) { qeSeq = null; }
+    var snapshot = mazSnapHeaders(seq, qeSeq);
+    var clipLinkMaps = [], ti, aCount = mazNumTracks(seq, "audio");
+    for (ti = 0; ti < aCount; ti++) {
+      try {
+        var group = mazCharGroup(seq, ti, { firstClipOnly: true });
+        var map = mazCaptureClipLinkMap(seq, group.audio, group.video);
+        map.seedTrack = ti;
+        clipLinkMaps.push(map);
+      } catch (mapErr) {}
+    }
+    return mazJson(true, "Pre-analysis timeline state captured.", {
+      snapshot: snapshot,
+      clipLinkMaps: clipLinkMaps,
+      audioTrackCount: aCount,
+      sequenceName: String(seq.name || ""),
+      sequenceID: String(seq.sequenceID || "")
+    });
+  } catch (e) {
+    return mazJson(false, "mazCaptureTimelineState failed: " + String(e));
+  }
+}
+/**
+ * Restore full timeline state from mazCaptureTimelineState.
+ * Intended immediately after Validate/analysis completes — before Stage 4 cut points.
+ */
+function mazRestoreTimelineState(paramsJson) {
+  try {
+    if (!app || !app.project || !app.project.activeSequence) return mazJson(false, "No active sequence.");
+    var seq = app.project.activeSequence;
+    var params = mazParse(paramsJson);
+    var snap = params.snapshot || null;
+    if (!snap || (!snap.audio && !snap.video)) return mazJson(false, "snapshot required.");
+    var qeSeq = null;
+    try { qeSeq = mazEnableQE(); } catch (qeErr) { qeSeq = null; }
+    var restoreMeta = {
+      locks: false, syncLocks: false, mute: false, solo: false,
+      linkedSelection: false, relinkedSegments: 0, selectionCleared: false
+    };
+    mazRestoreHeaders(seq, qeSeq, snap);
+    restoreMeta.locks = true;
+    restoreMeta.syncLocks = true;
+    restoreMeta.mute = true;
+    restoreMeta.solo = true;
+    if (snap.linkedSelection && snap.linkedSelection.known) restoreMeta.linkedSelection = true;
+    // Fast safety clip-link pass only (early-outs when already linked).
+    var maps = params.clipLinkMaps || [];
+    if (maps && maps.length) {
+      try { restoreMeta.relinkedSegments = mazRestoreClipLinks(seq, maps); } catch (rlErr) {
+        restoreMeta.relinkedSegments = 0;
+      }
+    }
+    try { mazClearAllClipSelection(seq); restoreMeta.selectionCleared = true; } catch (cErr) {}
+    mazEmitProgress(100, "Timeline state restored");
+    return mazJson(true, "Full timeline state restored (before cut points).", {
+      postRestore: restoreMeta
+    });
+  } catch (e) {
+    return mazJson(false, "mazRestoreTimelineState failed: " + String(e));
+  }
+}
+/** Restore mute/lock/target/sync from mazPrepareTrackForRender snapshot. */
+function mazRestoreTrackMuteStates(paramsJson) {
+  try {
+    if (!app || !app.project || !app.project.activeSequence) return mazJson(false, "No active sequence.");
+    var seq = app.project.activeSequence;
+    var params = mazParse(paramsJson);
+    var snap = params.snapshot || params;
+    if (!snap || (!snap.audio && !snap.video)) return mazJson(false, "snapshot required.");
+    var qeSeq = null;
+    try { qeSeq = mazEnableQE(); } catch (qeErr) { qeSeq = null; }
+    var restoredMute = 0, i, e, dom, qe;
+    if (snap.audio) {
+      for (i = 0; i < snap.audio.length; i++) {
+        e = snap.audio[i]; if (!e) continue;
+        dom = mazDom(seq, "audio", e.index);
+        qe = mazQe(qeSeq, "audio", e.index);
+        if (e.muted !== undefined && e.muted !== null) {
+          mazSetMuted(dom, !!e.muted);
+          restoredMute++;
+        }
+        if (e.locked !== undefined && e.locked !== null) mazSetLocked(dom, qe, !!e.locked);
+        if (e.solo !== undefined && e.solo !== null) mazSetSolo(qe, !!e.solo);
+        if (e.targeted !== undefined && e.targeted !== null) mazSetTargeted(dom, !!e.targeted);
+        if (e.syncLock !== undefined && e.syncLock !== null) {
+          mazSetSync(qe, !!e.syncLock);
+          mazSetSyncDom(dom, !!e.syncLock);
+        }
+      }
+    }
+    if (snap.video) {
+      for (i = 0; i < snap.video.length; i++) {
+        e = snap.video[i]; if (!e) continue;
+        dom = mazDom(seq, "video", e.index);
+        qe = mazQe(qeSeq, "video", e.index);
+        if (e.muted !== undefined && e.muted !== null) mazSetMuted(dom, !!e.muted);
+        if (e.locked !== undefined && e.locked !== null) mazSetLocked(dom, qe, !!e.locked);
+        if (e.solo !== undefined && e.solo !== null) mazSetSolo(qe, !!e.solo);
+        if (e.targeted !== undefined && e.targeted !== null) mazSetTargeted(dom, !!e.targeted);
+        if (e.syncLock !== undefined && e.syncLock !== null) {
+          mazSetSync(qe, !!e.syncLock);
+          mazSetSyncDom(dom, !!e.syncLock);
+        }
+      }
+    }
+    try {
+      if (snap.linkedSelection && snap.linkedSelection.known) mazSetLinkedSel(!!snap.linkedSelection.enabled);
+    } catch (lsErr) {}
+    mazEmitProgress(55, "Unmuting tracks...");
+    return mazJson(true, "Track mute states restored.", { restoredMute: restoredMute });
+  } catch (e) {
+    return mazJson(false, "mazRestoreTrackMuteStates failed: " + String(e));
+  }
 }
 function mazIsAutoCutDebrisName(name) {
   var sn = String(name || "");
@@ -1182,14 +1979,19 @@ function createRevertSnapshot() {
       var orig = mazFindSeq({ sequenceId: originalId });
       mazOpenSeq(orig && orig.sequence ? orig.sequence : sequence, orig ? orig.projectItem : null);
     } catch (e4) {}
-    return mazJson(true, "Revert snapshot created.", {
+    return mazJson(true,
+      "Revert snapshot created. Working sequence stays \"" + originalName +
+      "\"; backup \"" + backupName + "\" stored in " + MAZ_BIN + ".",
+      {
       ok: true,
       backupId: backupId,
       originalSequenceId: originalId,
       originalName: originalName,
+      workingSequenceName: originalName,
       backupSequenceId: backupId,
       backupNodeId: backupNodeId,
       backupName: backupName,
+      backupBin: MAZ_BIN,
       createdAt: stamp
     });
   } catch (e) { return mazJson(false, "createRevertSnapshot failed: " + String(e)); }
@@ -1644,10 +2446,678 @@ function sweepOrphanBackups() {
     });
   }
 }
+/**
+ * Collect unique ascending cut times (speech/silence boundaries) from ranges.
+ * Dedupes within tolSec (default 1 ms) so razor is not applied twice at the same edge.
+ */
+function mazCollectBoundaryTimes(ranges, tolSec) {
+  var raw = [], out = [], i, t;
+  if (!tolSec || isNaN(Number(tolSec))) tolSec = 0.001;
+  if (!ranges || !ranges.length) return out;
+  for (i = 0; i < ranges.length; i++) {
+    if (!ranges[i]) continue;
+    t = Number(ranges[i].start);
+    if (!isNaN(t)) raw.push(t);
+    t = Number(ranges[i].end);
+    if (!isNaN(t)) raw.push(t);
+  }
+  raw.sort(function (a, b) { return a - b; });
+  for (i = 0; i < raw.length; i++) {
+    if (!out.length || Math.abs(raw[i] - out[out.length - 1]) > tolSec) out.push(raw[i]);
+  }
+  return out;
+}
+/**
+ * Stage 4 — Non-destructive razor-only pass.
+ * Razors at every silence/speech boundary across mazCharGroup audio+video.
+ * Does NOT call mazLiftWindow / delete. Snapshot backup is created by the client
+ * via createRevertSnapshot() immediately before this call.
+ */
+function runAutoRazor(paramsJson) {
+  var snap = null, seq = null, qeSeq = null;
+  var outOk = false, outMsg = "", outData = null;
+  var restoreMeta = { locks: false, syncLocks: false, mute: false, solo: false, linkedSelection: false, relinkedSegments: 0 };
+  var linkMaps = [];
+  var deferClipRelink = false;
+  var anyPreserve = false;
+  try {
+    if (!app || !app.project || !app.project.activeSequence) {
+      return mazJson(false, "No active sequence.");
+    }
+    seq = app.project.activeSequence;
+    var params = mazParse(paramsJson), perTrack = params.perTrackRanges || {}, enabled = params.enabledTracks || [];
+    var frozenGroups = params.frozenGroups || params.characterGroupsByTrack || null;
+    // Legacy flag: ignored for full post-section loops (safety pass is always cheap now).
+    // Kept so older clients still parse; Stage 4 always does a fast safety relink.
+    deferClipRelink = !!params.deferClipRelink;
+    var reqMarginBeforeSec = Number(params.marginBeforeSec);
+    var reqMarginAfterSec = Number(params.marginAfterSec);
+    var liveMarginBeforeSec = Number(params.liveMarginBeforeSec);
+    var liveMarginAfterSec = Number(params.liveMarginAfterSec);
+    var marginBeforeSec = reqMarginBeforeSec; if (isNaN(marginBeforeSec)) marginBeforeSec = 0.08;
+    var marginAfterSec = reqMarginAfterSec; if (isNaN(marginAfterSec)) marginAfterSec = 0.08;
+    var minSilenceSec = Number(params.minSilenceSec); if (isNaN(minSilenceSec)) minSilenceSec = 0.35;
+    var rangesFromValidate = !!params.rangesFromValidate;
+    // Client already baked live B/A into perTrackRanges — do not re-apply/clamp again.
+    if (rangesFromValidate) {
+      marginBeforeSec = 0;
+      marginAfterSec = 0;
+    }
+    var et = [], ei;
+    for (ei = 0; ei < enabled.length; ei++) {
+      var en = Number(enabled[ei]);
+      if (!isNaN(en) && en >= 0) et.push(en);
+    }
+    enabled = et;
+    qeSeq = mazEnableQE();
+    snap = mazSnapHeaders(seq, qeSeq);
+    mazSetLinkedSel(false);
+    var fps = mazFps(seq), seqDur = mazSeqDur(seq);
+    var keys = mazResolveCutTrackKeys(perTrack, enabled), summaries = [], errors = [], tk, bi;
+    var frozenOut = {};
+    var totalBoundaries = 0, cutIndex = 0, lastEmitCut = -999;
+    var prepared = [];
+    var preparedRangeCount = 0;
+    var samplePrepared = "";
+    for (tk = 0; tk < keys.length; tk++) {
+      var preIdx = keys[tk];
+      var preRaw = perTrack[String(preIdx)] || [];
+      var preWork = mazPrepareRanges(preRaw, marginBeforeSec, marginAfterSec, seqDur, minSilenceSec);
+      // mazPrepareRanges returns descending; rebuild ascending for boundary collect
+      preWork.sort(function (a, b) { return a.start - b.start; });
+      var bounds = mazCollectBoundaryTimes(preWork, 0.001);
+      totalBoundaries += bounds.length;
+      preparedRangeCount += preWork.length;
+      if (!samplePrepared && preWork.length) {
+        samplePrepared = "[" + Number(preWork[0].start).toFixed(3) + "," + Number(preWork[0].end).toFixed(3) + "]";
+        if (preWork.length > 1) {
+          samplePrepared += ",[" + Number(preWork[1].start).toFixed(3) + "," + Number(preWork[1].end).toFixed(3) + "]";
+        }
+      }
+      prepared.push({ trackIdx: preIdx, work: preWork, boundaries: bounds });
+    }
+    var marginInfo4 = {
+      rangesFromValidate: rangesFromValidate,
+      requestedBeforeSec: isNaN(reqMarginBeforeSec) ? null : reqMarginBeforeSec,
+      requestedAfterSec: isNaN(reqMarginAfterSec) ? null : reqMarginAfterSec,
+      liveBeforeSec: isNaN(liveMarginBeforeSec) ? null : liveMarginBeforeSec,
+      liveAfterSec: isNaN(liveMarginAfterSec) ? null : liveMarginAfterSec,
+      effectiveBeforeSec: marginBeforeSec,
+      effectiveAfterSec: marginAfterSec,
+      minSilenceSec: minSilenceSec,
+      preparedRangeCount: preparedRangeCount,
+      samplePrepared: samplePrepared || "(none)"
+    };
+    if (totalBoundaries < 1) totalBoundaries = 1;
+    // ── Phase A: resolve groups + capture link maps (NO razor yet) ──
+    var razorJobs = [];
+    anyPreserve = false;
+    for (tk = 0; tk < prepared.length; tk++) {
+      var trackIdx = prepared[tk].trackIdx, trackName = "A" + (trackIdx + 1);
+      var work = prepared[tk].work;
+      var boundaries = prepared[tk].boundaries;
+      var group = mazPickCharGroup(seq, trackIdx, enabled, frozenGroups);
+      frozenOut[String(trackIdx)] = { audio: group.audio.slice(0), video: group.video.slice(0), method: group.method || "none" };
+      var linkMap = mazCaptureClipLinkMap(seq, group.audio, group.video);
+      var preserveLinks = mazShouldPreserveLinks(linkMap, group);
+      if (preserveLinks) { linkMap.wasLinked = true; anyPreserve = true; }
+      linkMaps.push(linkMap);
+      var groupName = trackName;
+      try {
+        var atr = seq.audioTracks[trackIdx];
+        if (atr && atr.name) groupName = String(atr.name);
+      } catch (gn) {}
+      var summary = {
+        trackName: trackName,
+        trackIndex: trackIdx,
+        trackLabel: trackName,
+        isolatedVideoTracks: group.video.slice(0),
+        isolatedAudioTracks: group.audio.slice(0),
+        rangesProcessed: work.length,
+        boundariesTotal: boundaries.length,
+        razorsApplied: 0,
+        clipsLifted: 0,
+        regionsCut: 0,
+        regionsTotal: work.length,
+        isolatedGroup: { audio: group.audio, video: group.video },
+        linkMethod: group.method || "none",
+        wasLinked: !!linkMap.wasLinked,
+        prelinked: 0,
+        safetyRelinked: 0,
+        linkEntryCount: linkMap.entryCount || 0,
+        linkedLabels: [],
+        cutMode: "razorOnly",
+        errors: []
+      };
+      var li, labels = [];
+      for (li = 0; li < group.video.length; li++) labels.push("V" + (group.video[li] + 1));
+      for (li = 0; li < group.audio.length; li++) labels.push("A" + (group.audio[li] + 1));
+      summary.linkedLabels = labels;
+      razorJobs.push({
+        trackIdx: trackIdx,
+        trackName: trackName,
+        groupName: groupName,
+        group: group,
+        linkMap: linkMap,
+        preserveLinks: preserveLinks,
+        boundaries: boundaries,
+        summary: summary
+      });
+      summaries.push(summary);
+    }
+    // ── Phase B: link ONLY groups that still have unlinked pairs (no one-by-one when already linked) ──
+    mazEmitProgress(10, "Linking clips before razor...");
+    for (tk = 0; tk < razorJobs.length; tk++) {
+      var job = razorJobs[tk];
+      if (!job.preserveLinks) continue;
+      try {
+        // Captured real A/V links before razor → already linked; skip selection thrash.
+        if (job.linkMap && job.linkMap.wasLinked && job.linkMap.entryCount > 0) {
+          job.summary.prelinked = 0;
+          job.linkMap.skippedPrelinkAlreadyLinked = true;
+          job.linkMap.skipSafetyRelink = true;
+          continue;
+        }
+        mazIsolate(seq, qeSeq, job.group.audio, job.group.video);
+        job.summary.prelinked = mazEnsureGroupPrelinked(seq, job.linkMap, job.group);
+        // After batch prelink, linkedSelection will keep razor children linked.
+        if (job.linkMap) job.linkMap.skipSafetyRelink = true;
+      } catch (preErr) {
+        job.summary.errors.push("prelink: " + String(preErr));
+        errors.push({ trackIndex: job.trackIdx, trackName: job.trackName, error: "prelink: " + String(preErr) });
+      }
+    }
+    if (anyPreserve) {
+      try { mazSetLinkedSel(true); } catch (lsOnAll) {}
+    }
+    // ── Phase C: razor only (clips already linked; linkedSelection ON for wasLinked groups) ──
+    mazEmitProgress(15, "Setting up cut points...");
+    for (tk = 0; tk < razorJobs.length; tk++) {
+      job = razorJobs[tk];
+      try {
+        mazIsolate(seq, qeSeq, job.group.audio, job.group.video);
+        if (job.preserveLinks) {
+          try { mazSetLinkedSel(true); } catch (lsOn) {}
+          if (job.linkMap) {
+            job.linkMap.linkedSelectionDuringRazor = true;
+            job.linkMap.skipSafetyRelink = true;
+          }
+        }
+        for (bi = 0; bi < job.boundaries.length; bi++) {
+          cutIndex++;
+          if (cutIndex === 1 || cutIndex === totalBoundaries || (cutIndex - lastEmitCut) >= 25) {
+            lastEmitCut = cutIndex;
+            var pctCut = 15 + Math.floor((cutIndex / totalBoundaries) * 75);
+            if (pctCut > 90) pctCut = 90;
+            mazEmitProgress(pctCut, "Setting up cut points " + job.groupName + " (" + cutIndex + "/" + totalBoundaries + ")...");
+          }
+          try {
+            var rz = mazRazorTracks(qeSeq, job.boundaries[bi], fps, job.group.audio, job.group.video);
+            job.summary.razorsApplied += (rz.razored || 0);
+          } catch (boundErr) {
+            var em = String(boundErr);
+            job.summary.errors.push(em);
+            errors.push({
+              trackIndex: job.trackIdx,
+              trackName: job.trackName,
+              time: job.boundaries[bi],
+              error: em
+            });
+          }
+        }
+      } catch (trackErr) {
+        job.summary.error = String(trackErr);
+        job.summary.errors.push(String(trackErr));
+        errors.push({ trackIndex: job.trackIdx, trackName: job.trackName, error: String(trackErr) });
+      }
+    }
+    try { mazSetLinkedSel(false); } catch (lsOffAll) {}
+    // No mid-loop / post-razor one-by-one relink when wasLinked + linkedSelection.
+    // Finally restores mute/solo/lock only; safetyRelinked stays 0 for those groups.
+    var totalRazors = 0, boundCount = 0;
+    for (tk = 0; tk < summaries.length; tk++) {
+      totalRazors += (summaries[tk].razorsApplied || 0);
+      boundCount += (summaries[tk].boundariesTotal || 0);
+    }
+    outOk = totalRazors > 0;
+    if (!keys.length) {
+      outOk = false;
+      outMsg = "No tracks to razor.";
+    } else if (totalRazors > 0) {
+      outMsg = "Razor-only complete. Applied " + totalRazors + " razor(s) across " + summaries.length + " track group(s).";
+    } else {
+      outMsg = boundCount ? "No razors applied (QE razor failed)." : "No cut boundaries to razor.";
+      outOk = false;
+    }
+    outData = {
+      cutMode: "razorOnly",
+      razorsApplied: totalRazors,
+      boundariesTotal: boundCount,
+      deletedCount: 0,
+      deletedSeconds: 0,
+      clipsLifted: 0,
+      rangesFromValidate: rangesFromValidate,
+      marginInfo: marginInfo4,
+      trackSummaries: summaries,
+      frozenGroups: frozenOut,
+      clipLinkMaps: linkMaps,
+      errors: errors,
+      fps: fps,
+      seqDur: seqDur
+    };
+  } catch (e) {
+    outOk = false;
+    outMsg = "runAutoRazor failed: " + String(e);
+    outData = { cutMode: "razorOnly", errors: [{ error: String(e) }], clipLinkMaps: linkMaps };
+  } finally {
+    try { mazEmitProgress(95, "Restoring timeline state..."); } catch (pe1) {}
+    // wasLinked + linkedSelection during razor → skip per-segment safety relink
+    // so safetyRelinked stays 0 (no speech/partner one-by-one selection).
+    // Maps without skipSafetyRelink still get a fast batch pass if needed.
+    try {
+      var skipStage4Safety = !!anyPreserve;
+      mazPostEditRestoreState(seq, qeSeq, snap, linkMaps, restoreMeta, skipStage4Safety);
+      restoreMeta.prelinkMode = true;
+      restoreMeta.linkedSelectionPreserved = skipStage4Safety;
+    } catch (restoreErr) {}
+    try {
+      if (!outData) outData = { cutMode: "razorOnly" };
+      if (!outData.clipLinkMaps) outData.clipLinkMaps = linkMaps;
+      // Mirror per-summary safety count (0 when skipped).
+      var s4i;
+      for (s4i = 0; s4i < (outData.trackSummaries || []).length; s4i++) {
+        if (outData.trackSummaries[s4i]) {
+          outData.trackSummaries[s4i].safetyRelinked = restoreMeta.relinkedSegments || 0;
+        }
+      }
+      outData.postCutRestore = restoreMeta;
+      outData.postCutRestoreMessage =
+        "Post-razor state restored: locks/mute/solo/targets/sync/linkedSelection=" +
+        (restoreMeta.locks ? "restored" : "skipped") +
+        ", safetyRelinked=" + (restoreMeta.relinkedSegments || 0) +
+        (restoreMeta.safetyRelinkSkipped ? " (skipped: linkedSelection)" : "");
+      if (outMsg) outMsg = outMsg + " " + outData.postCutRestoreMessage;
+    } catch (metaErr) {}
+    try {
+      if (outOk) mazEmitProgress(100, "Cut points set (razor only)");
+    } catch (pe2) {}
+  }
+  return mazJson(outOk, outMsg, outData);
+}
+/**
+ * True when section midpoint falls inside a silence interval (±tolSec).
+ * Used to classify Section[0] as silence vs speech.
+ */
+function mazSectionIsSilence(secStart, secEnd, silences, tolSec) {
+  var tol = (tolSec === undefined || tolSec === null || isNaN(Number(tolSec))) ? 0.02 : Number(tolSec);
+  var mid = (Number(secStart) + Number(secEnd)) * 0.5, i, s, e;
+  if (isNaN(mid)) return false;
+  if (!silences || !silences.length) return false;
+  for (i = 0; i < silences.length; i++) {
+    if (!silences[i]) continue;
+    s = Number(silences[i].start);
+    e = Number(silences[i].end);
+    if (isNaN(s) || isNaN(e)) continue;
+    if (mid >= (s - tol) && mid <= (e + tol)) return true;
+    // overlap fallback
+    if (e > (secStart - tol) && s < (secEnd + tol) && (Math.min(e, secEnd) - Math.max(s, secStart)) > tol) {
+      return true;
+    }
+  }
+  return false;
+}
+/**
+ * Partition [0, seqDur] at silence/speech boundaries and assign alternating
+ * Delete/Keep from first-section classification (silence→Delete first, speech→Keep first).
+ */
+function mazBuildAlternatingSectionPlan(silenceRanges, seqDur, tolSec) {
+  var tol = (tolSec === undefined || tolSec === null || isNaN(Number(tolSec))) ? 0.02 : Number(tolSec);
+  var bounds = mazCollectBoundaryTimes(silenceRanges, 0.001);
+  var points = [], i, t, sections = [], firstKind = "speech";
+  var dur = Number(seqDur);
+  if (isNaN(dur) || dur < 0) dur = 0;
+  points.push(0);
+  for (i = 0; i < bounds.length; i++) {
+    t = Number(bounds[i]);
+    if (isNaN(t)) continue;
+    if (t <= tol) continue;
+    if (dur > 0 && t >= (dur - tol)) continue;
+    if (!points.length || Math.abs(t - points[points.length - 1]) > 0.001) points.push(t);
+  }
+  if (dur > 0) {
+    if (Math.abs(points[points.length - 1] - dur) > 0.001) points.push(dur);
+    else points[points.length - 1] = dur;
+  }
+  if (points.length < 2) {
+    sections.push({
+      index: 0,
+      start: 0,
+      end: dur > 0 ? dur : 0,
+      kind: mazSectionIsSilence(0, dur > 0 ? dur : 0.001, silenceRanges, tol) ? "silence" : "speech",
+      action: "Keep"
+    });
+    firstKind = sections[0].kind;
+    if (firstKind === "silence") sections[0].action = "Delete";
+    return { firstKind: firstKind, sections: sections, boundaryCount: bounds.length };
+  }
+  for (i = 0; i < points.length - 1; i++) {
+    var a = points[i], b = points[i + 1];
+    if (!(b > a)) continue;
+    var kind = mazSectionIsSilence(a, b, silenceRanges, tol) ? "silence" : "speech";
+    sections.push({ index: sections.length, start: a, end: b, kind: kind, action: "Keep" });
+  }
+  if (!sections.length) {
+    return { firstKind: "speech", sections: [], boundaryCount: bounds.length };
+  }
+  firstKind = sections[0].kind;
+  for (i = 0; i < sections.length; i++) {
+    if (firstKind === "silence") {
+      sections[i].action = (i % 2 === 0) ? "Delete" : "Keep";
+    } else {
+      sections[i].action = (i % 2 === 0) ? "Keep" : "Delete";
+    }
+  }
+  return { firstKind: firstKind, sections: sections, boundaryCount: bounds.length };
+}
+/**
+ * Stage 5 — Alternating Delete/Keep from first-section classifier.
+ * Deletes only sections marked Delete via mazLiftWindow (reverse chronological).
+ * Expects Stage 4 razors already applied. Does not create backups (Stage 3 client).
+ */
+function executeAlternatingSectionPlan(paramsJson) {
+  var snap = null, seq = null, qeSeq = null;
+  var outOk = false, outMsg = "", outData = null;
+  var restoreMeta = { locks: false, syncLocks: false, mute: false, solo: false, linkedSelection: false, relinkedSegments: 0 };
+  var linkMaps = [];
+  try {
+    if (!app || !app.project || !app.project.activeSequence) {
+      return mazJson(false, "No active sequence.");
+    }
+    seq = app.project.activeSequence;
+    var params = mazParse(paramsJson), perTrack = params.perTrackRanges || {}, enabled = params.enabledTracks || [];
+    var frozenGroups = params.frozenGroups || params.characterGroupsByTrack || null;
+    // Prefer Stage-4 pre-razor link maps (links are already broken after razor).
+    if (params.clipLinkMaps && params.clipLinkMaps.length) {
+      linkMaps = params.clipLinkMaps;
+    }
+    var reqMarginBeforeSec5 = Number(params.marginBeforeSec);
+    var reqMarginAfterSec5 = Number(params.marginAfterSec);
+    var liveMarginBeforeSec5 = Number(params.liveMarginBeforeSec);
+    var liveMarginAfterSec5 = Number(params.liveMarginAfterSec);
+    var marginBeforeSec = reqMarginBeforeSec5; if (isNaN(marginBeforeSec)) marginBeforeSec = 0.08;
+    var marginAfterSec = reqMarginAfterSec5; if (isNaN(marginAfterSec)) marginAfterSec = 0.08;
+    var minSilenceSec = Number(params.minSilenceSec); if (isNaN(minSilenceSec)) minSilenceSec = 0.35;
+    var minDeleteSec = Number(params.minDeleteSec);
+    if (isNaN(minDeleteSec) || minDeleteSec < 0) minDeleteSec = 0.02;
+    var rangesFromValidate = !!params.rangesFromValidate;
+    // Client already baked live B/A into perTrackRanges — do not re-apply/clamp again.
+    if (rangesFromValidate) {
+      marginBeforeSec = 0;
+      marginAfterSec = 0;
+    }
+    var et = [], ei;
+    for (ei = 0; ei < enabled.length; ei++) {
+      var en = Number(enabled[ei]);
+      if (!isNaN(en) && en >= 0) et.push(en);
+    }
+    enabled = et;
+    qeSeq = mazEnableQE();
+    snap = mazSnapHeaders(seq, qeSeq);
+    mazSetLinkedSel(false);
+    var fps = mazFps(seq), seqDur = mazSeqDur(seq);
+    var keys = mazResolveCutTrackKeys(perTrack, enabled), summaries = [], errors = [], tk, si;
+    var deletedCount = 0, deletedSeconds = 0, totalDeletes = 0, delIndex = 0, lastEmit = -999;
+    var prepared = [];
+    var preparedRangeCount5 = 0;
+    var samplePrepared5 = "";
+    for (tk = 0; tk < keys.length; tk++) {
+      var preIdx = keys[tk];
+      var preRaw = perTrack[String(preIdx)] || [];
+      var preWork = mazPrepareRanges(preRaw, marginBeforeSec, marginAfterSec, seqDur, minSilenceSec);
+      preWork.sort(function (a, b) { return a.start - b.start; });
+      preparedRangeCount5 += preWork.length;
+      if (!samplePrepared5 && preWork.length) {
+        samplePrepared5 = "[" + Number(preWork[0].start).toFixed(3) + "," + Number(preWork[0].end).toFixed(3) + "]";
+        if (preWork.length > 1) {
+          samplePrepared5 += ",[" + Number(preWork[1].start).toFixed(3) + "," + Number(preWork[1].end).toFixed(3) + "]";
+        }
+      }
+      var plan = mazBuildAlternatingSectionPlan(preWork, seqDur, 0.02);
+      var deleteList = [], di;
+      for (di = 0; di < plan.sections.length; di++) {
+        if (plan.sections[di].action === "Delete") {
+          if ((plan.sections[di].end - plan.sections[di].start) >= minDeleteSec) {
+            deleteList.push(plan.sections[di]);
+          }
+        }
+      }
+      // Reverse chronological so earlier indices stay stable during lift
+      deleteList.sort(function (a, b) { return b.start - a.start; });
+      totalDeletes += deleteList.length;
+      prepared.push({
+        trackIdx: preIdx,
+        work: preWork,
+        plan: plan,
+        deleteList: deleteList
+      });
+    }
+    var marginInfo5 = {
+      rangesFromValidate: rangesFromValidate,
+      requestedBeforeSec: isNaN(reqMarginBeforeSec5) ? null : reqMarginBeforeSec5,
+      requestedAfterSec: isNaN(reqMarginAfterSec5) ? null : reqMarginAfterSec5,
+      liveBeforeSec: isNaN(liveMarginBeforeSec5) ? null : liveMarginBeforeSec5,
+      liveAfterSec: isNaN(liveMarginAfterSec5) ? null : liveMarginAfterSec5,
+      effectiveBeforeSec: marginBeforeSec,
+      effectiveAfterSec: marginAfterSec,
+      minSilenceSec: minSilenceSec,
+      preparedRangeCount: preparedRangeCount5,
+      samplePrepared: samplePrepared5 || "(none)"
+    };
+    if (totalDeletes < 1) totalDeletes = 1;
+    // ── Phase A: resolve groups + link maps (NO delete yet) ──
+    var delJobs = [], anyPreserve5 = false;
+    for (tk = 0; tk < prepared.length; tk++) {
+      var trackIdx = prepared[tk].trackIdx, trackName = "A" + (trackIdx + 1);
+      var work = prepared[tk].work;
+      var plan = prepared[tk].plan;
+      var deleteList = prepared[tk].deleteList;
+      var group = mazPickCharGroup(seq, trackIdx, enabled, frozenGroups);
+      var linkMap = null, lmi;
+      for (lmi = 0; lmi < linkMaps.length; lmi++) {
+        if (linkMaps[lmi] && mazInList(linkMaps[lmi].audioTracks, trackIdx)) {
+          linkMap = linkMaps[lmi];
+          break;
+        }
+      }
+      if (!linkMap) {
+        linkMap = mazCaptureClipLinkMap(seq, group.audio, group.video);
+        linkMaps.push(linkMap);
+      }
+      var preserveLinks = mazShouldPreserveLinks(linkMap, group);
+      if (preserveLinks) {
+        linkMap.wasLinked = true;
+        linkMap.audioTracks = group.audio.slice(0);
+        linkMap.videoTracks = group.video.slice(0);
+        anyPreserve5 = true;
+      }
+      var groupName = trackName;
+      try {
+        var atr = seq.audioTracks[trackIdx];
+        if (atr && atr.name) groupName = String(atr.name);
+      } catch (gn) {}
+      var summary = {
+        trackName: trackName,
+        trackIndex: trackIdx,
+        trackLabel: trackName,
+        isolatedVideoTracks: group.video.slice(0),
+        isolatedAudioTracks: group.audio.slice(0),
+        rangesProcessed: work.length,
+        sectionsTotal: plan.sections.length,
+        firstKind: plan.firstKind,
+        deletePlanned: deleteList.length,
+        razorsApplied: 0,
+        clipsLifted: 0,
+        regionsCut: 0,
+        regionsTotal: deleteList.length,
+        isolatedGroup: { audio: group.audio, video: group.video },
+        linkMethod: group.method || "none",
+        wasLinked: !!linkMap.wasLinked,
+        prelinked: 0,
+        safetyRelinked: 0,
+        linkEntryCount: linkMap.entryCount || 0,
+        linkedLabels: [],
+        cutMode: "alternatingDelete",
+        errors: []
+      };
+      var li, labels = [];
+      for (li = 0; li < group.video.length; li++) labels.push("V" + (group.video[li] + 1));
+      for (li = 0; li < group.audio.length; li++) labels.push("A" + (group.audio[li] + 1));
+      summary.linkedLabels = labels;
+      delJobs.push({
+        trackIdx: trackIdx,
+        trackName: trackName,
+        groupName: groupName,
+        group: group,
+        linkMap: linkMap,
+        preserveLinks: preserveLinks,
+        deleteList: deleteList,
+        labels: labels,
+        summary: summary
+      });
+      summaries.push(summary);
+    }
+    // ── Phase B: link ALL target groups BEFORE any alternating delete ──
+    mazEmitProgress(10, "Linking clips before delete...");
+    for (tk = 0; tk < delJobs.length; tk++) {
+      var djob = delJobs[tk];
+      if (!djob.preserveLinks) continue;
+      try {
+        mazIsolate(seq, qeSeq, djob.group.audio, djob.group.video);
+        djob.summary.prelinked = mazEnsureGroupPrelinked(seq, djob.linkMap, djob.group);
+      } catch (preErr5) {
+        djob.summary.errors.push("prelink: " + String(preErr5));
+        errors.push({ trackIndex: djob.trackIdx, trackName: djob.trackName, error: "prelink: " + String(preErr5) });
+      }
+    }
+    if (anyPreserve5) {
+      try { mazSetLinkedSel(true); } catch (lsOnAll5) {}
+    }
+    // ── Phase C: alternating delete only (clips already linked) ──
+    mazEmitProgress(15, "Performing cuts...");
+    for (tk = 0; tk < delJobs.length; tk++) {
+      djob = delJobs[tk];
+      try {
+        mazIsolate(seq, qeSeq, djob.group.audio, djob.group.video);
+        if (djob.preserveLinks) {
+          try { mazSetLinkedSel(true); } catch (lsOn5) {}
+        }
+        var liftIndex = mazBuildLiftClipIndex(qeSeq, djob.group.audio, djob.group.video);
+        var missStreak = 0;
+        for (si = 0; si < djob.deleteList.length; si++) {
+          delIndex++;
+          if (delIndex === 1 || delIndex === totalDeletes || (delIndex - lastEmit) >= 25) {
+            lastEmit = delIndex;
+            var pctCut = 15 + Math.floor((delIndex / totalDeletes) * 75);
+            if (pctCut > 90) pctCut = 90;
+            mazEmitProgress(pctCut, "Performing cuts " + djob.groupName + " (" + delIndex + "/" + totalDeletes + ")...");
+          }
+          try {
+            var sec = djob.deleteList[si];
+            var lifted = mazLiftWindowFromIndex(liftIndex, sec.start, sec.end, djob.group.audio, djob.group.video);
+            if (lifted <= 0) {
+              lifted = mazLiftWindow(qeSeq, sec.start, sec.end, djob.group.audio, djob.group.video);
+              if (lifted > 0) {
+                liftIndex = mazBuildLiftClipIndex(qeSeq, djob.group.audio, djob.group.video);
+                missStreak = 0;
+              } else {
+                missStreak++;
+              }
+            } else {
+              missStreak = 0;
+            }
+            djob.summary.clipsLifted += lifted;
+            if (lifted <= 0) {
+              var miss = "No clips lifted on " + djob.trackName + " [" + sec.start.toFixed(3) + "," + sec.end.toFixed(3) + "] kind=" + sec.kind + " group=" + djob.labels.join("+");
+              djob.summary.errors.push(miss);
+              errors.push({ trackIndex: djob.trackIdx, trackName: djob.trackName, start: sec.start, end: sec.end, kind: sec.kind, error: miss });
+              if (missStreak >= 8) {
+                liftIndex = mazBuildLiftClipIndex(qeSeq, djob.group.audio, djob.group.video);
+                missStreak = 0;
+              }
+            } else {
+              deletedCount++;
+              deletedSeconds += (sec.end - sec.start);
+              djob.summary.regionsCut++;
+            }
+          } catch (secErr) {
+            var em = String(secErr);
+            djob.summary.errors.push(em);
+            errors.push({ trackIndex: djob.trackIdx, trackName: djob.trackName, error: em });
+          }
+        }
+      } catch (trackErr) {
+        djob.summary.error = String(trackErr);
+        djob.summary.errors.push(String(trackErr));
+        errors.push({ trackIndex: djob.trackIdx, trackName: djob.trackName, error: String(trackErr) });
+      }
+    }
+    try { mazSetLinkedSel(false); } catch (lsOffAll5) {}
+    // No mid-loop per-section relink — finally does one fast safety pass only.
+    outOk = deletedCount > 0;
+    if (!keys.length) {
+      outOk = false;
+      outMsg = "No tracks for alternating delete.";
+    } else if (deletedCount > 0) {
+      outMsg = "Alternating delete complete. Lifted " + deletedCount + " section(s), ~" + deletedSeconds.toFixed(2) + "s.";
+    } else {
+      outMsg = "No sections deleted.";
+      outOk = false;
+    }
+    outData = {
+      cutMode: "alternatingDelete",
+      deletedCount: deletedCount,
+      deletedSeconds: deletedSeconds,
+      clipsLifted: deletedCount,
+      rangesFromValidate: rangesFromValidate,
+      marginInfo: marginInfo5,
+      trackSummaries: summaries,
+      clipLinkMaps: linkMaps,
+      errors: errors,
+      fps: fps,
+      seqDur: seqDur
+    };
+  } catch (e) {
+    outOk = false;
+    outMsg = "executeAlternatingSectionPlan failed: " + String(e);
+    outData = { cutMode: "alternatingDelete", errors: [{ error: String(e) }], clipLinkMaps: linkMaps };
+  } finally {
+    try { mazEmitProgress(95, "Restoring clip links & timeline state..."); } catch (pe1) {}
+    try {
+      // Fast safety relink only (skips already-linked Keep segments).
+      mazPostEditRestoreState(seq, qeSeq, snap, linkMaps, restoreMeta, false);
+      restoreMeta.prelinkMode = true;
+    } catch (restoreErr) {}
+    try {
+      if (!outData) outData = { cutMode: "alternatingDelete" };
+      if (!outData.clipLinkMaps) outData.clipLinkMaps = linkMaps;
+      outData.postCutRestore = restoreMeta;
+      outData.postCutRestoreMessage =
+        "Post-delete state restored: locks/mute/solo/targets/sync/linkedSelection=" +
+        (restoreMeta.locks ? "restored" : "skipped") +
+        ", safetyRelinked=" + (restoreMeta.relinkedSegments || 0);
+      if (outMsg) outMsg = outMsg + " " + outData.postCutRestoreMessage;
+    } catch (metaErr) {}
+    try {
+      if (outOk) mazEmitProgress(100, "Auto-Cut complete");
+    } catch (pe2) {}
+  }
+  return mazJson(outOk, outMsg, outData);
+}
 function runAutoCut(paramsJson) {
   var snap = null, seq = null, qeSeq = null, linkGroups = [];
   var outOk = false, outMsg = "", outData = null;
-  var restoreMeta = { locks: false, syncLocks: false, relinkedSegments: 0, linkedSelection: false };
+  var restoreMeta = { locks: false, syncLocks: false, mute: false, solo: false, linkedSelection: false, relinkedSegments: 0 };
+  var linkMaps = [];
   try {
     if (!app || !app.project || !app.project.activeSequence) {
       return mazJson(false, "No active sequence.");
@@ -1661,14 +3131,12 @@ function runAutoCut(paramsJson) {
     var perTrackIndependent = !!params.perTrackIndependent, silenceMode = params.silenceMode ? String(params.silenceMode) : "keepSpaces";
     var et = [], ei; for (ei = 0; ei < enabled.length; ei++) { var en = Number(enabled[ei]); if (!isNaN(en) && en >= 0) et.push(en); } enabled = et;
     if ((perTrackIndependent || enabled.length > 1) && silenceMode !== "keepSpaces") silenceMode = "keepSpaces";
-    // Pre-cut capture: locks, sync locks, targets, linked-selection + per-group wasLinked
+    // Pre-cut capture: locks, mute, solo, sync locks, targets, linked-selection + per-group wasLinked
     qeSeq = mazEnableQE();
     snap = mazSnapHeaders(seq, qeSeq);
     mazSetLinkedSel(false);
-    var fps = mazFps(seq), seqDur = mazSeqDur(seq), trackKeys = {}, key;
-    for (key in perTrack) if (perTrack.hasOwnProperty(key) && String(Number(key)) === String(key)) trackKeys[Number(key)] = true;
-    for (ei = 0; ei < enabled.length; ei++) trackKeys[enabled[ei]] = true;
-    var keys = mazKeys(trackKeys), deletedCount = 0, deletedSeconds = 0, summaries = [], errors = [], tk, r;
+    var fps = mazFps(seq), seqDur = mazSeqDur(seq);
+    var keys = mazResolveCutTrackKeys(perTrack, enabled), deletedCount = 0, deletedSeconds = 0, summaries = [], errors = [], tk, r;
     var totalCuts = 0, cutIndex = 0, lastEmitCut = -999;
     var prepared = [];
     for (tk = 0; tk < keys.length; tk++) {
@@ -1679,16 +3147,20 @@ function runAutoCut(paramsJson) {
       prepared.push({ trackIdx: preIdx, work: preWork });
     }
     if (totalCuts < 1) totalCuts = 1;
-    mazEmitProgress(10, "Cutting timeline...");
+    // Phase A: capture groups/maps. Phase B: prelink ALL. Phase C: cut.
+    var cutJobs = [], anyPreserveCut = false;
     for (tk = 0; tk < prepared.length; tk++) {
       var trackIdx = prepared[tk].trackIdx, trackName = "A" + (trackIdx + 1);
       var work = prepared[tk].work;
-      var group = mazCharGroup(seq, trackIdx);
-      var wasLinked = mazGroupWasLinked(seq, group);
+      var group = mazPickCharGroup(seq, trackIdx, enabled, null);
+      var linkMap = mazCaptureClipLinkMap(seq, group.audio, group.video);
+      var preserveLinks = mazShouldPreserveLinks(linkMap, group);
+      if (preserveLinks) { linkMap.wasLinked = true; anyPreserveCut = true; }
+      linkMaps.push(linkMap);
       linkGroups.push({
         audio: group.audio.slice(0),
         video: group.video.slice(0),
-        wasLinked: wasLinked,
+        wasLinked: !!linkMap.wasLinked,
         trackIndex: trackIdx
       });
       var groupName = trackName;
@@ -1702,48 +3174,77 @@ function runAutoCut(paramsJson) {
         rangesProcessed: work.length, razorsApplied: 0, clipsLifted: 0, regionsCut: 0, regionsTotal: work.length,
         isolatedGroup: { audio: group.audio, video: group.video },
         linkMethod: group.method || "none",
-        wasLinked: wasLinked,
+        wasLinked: !!linkMap.wasLinked,
+        prelinked: 0,
+        safetyRelinked: 0,
+        linkEntryCount: linkMap.entryCount || 0,
         linkedLabels: [], errors: []
       };
       var li, labels = []; for (li = 0; li < group.video.length; li++) labels.push("V" + (group.video[li] + 1));
       for (li = 0; li < group.audio.length; li++) labels.push("A" + (group.audio[li] + 1));
       summary.linkedLabels = labels;
+      cutJobs.push({
+        trackIdx: trackIdx, trackName: trackName, groupName: groupName,
+        group: group, linkMap: linkMap, preserveLinks: preserveLinks,
+        work: work, labels: labels, summary: summary
+      });
+      summaries.push(summary);
+    }
+    mazEmitProgress(10, "Linking clips before cut...");
+    for (tk = 0; tk < cutJobs.length; tk++) {
+      var cjob = cutJobs[tk];
+      if (!cjob.preserveLinks) continue;
       try {
-        mazIsolate(seq, qeSeq, group.audio, group.video);
-        for (r = 0; r < work.length; r++) {
+        mazIsolate(seq, qeSeq, cjob.group.audio, cjob.group.video);
+        cjob.summary.prelinked = mazEnsureGroupPrelinked(seq, cjob.linkMap, cjob.group);
+      } catch (preCutErr) {
+        cjob.summary.errors.push("prelink: " + String(preCutErr));
+      }
+    }
+    if (anyPreserveCut) {
+      try { mazSetLinkedSel(true); } catch (lsOnCutAll) {}
+    }
+    mazEmitProgress(15, "Cutting timeline...");
+    for (tk = 0; tk < cutJobs.length; tk++) {
+      cjob = cutJobs[tk];
+      try {
+        mazIsolate(seq, qeSeq, cjob.group.audio, cjob.group.video);
+        if (cjob.preserveLinks) {
+          try { mazSetLinkedSel(true); } catch (lsOnCut) {}
+        }
+        for (r = 0; r < cjob.work.length; r++) {
           cutIndex++;
           if (cutIndex === 1 || cutIndex === totalCuts || (cutIndex - lastEmitCut) >= 10) {
             lastEmitCut = cutIndex;
-            var pctCut = 10 + Math.floor((cutIndex / totalCuts) * 80);
+            var pctCut = 15 + Math.floor((cutIndex / totalCuts) * 75);
             if (pctCut > 90) pctCut = 90;
-            mazEmitProgress(
-              pctCut,
-              "Cutting " + groupName + " (" + cutIndex + "/" + totalCuts + ")..."
-            );
+            mazEmitProgress(pctCut, "Cutting " + cjob.groupName + " (" + cutIndex + "/" + totalCuts + ")...");
           }
           try {
-            var rz1 = mazRazorTracks(qeSeq, work[r].start, fps, group.audio, group.video);
-            var rz2 = mazRazorTracks(qeSeq, work[r].end, fps, group.audio, group.video);
-            summary.razorsApplied += (rz1.razored || 0) + (rz2.razored || 0);
-            var lifted = mazLiftWindow(qeSeq, work[r].start, work[r].end, group.audio, group.video);
-            summary.clipsLifted += lifted;
+            var rz1 = mazRazorTracks(qeSeq, cjob.work[r].start, fps, cjob.group.audio, cjob.group.video);
+            var rz2 = mazRazorTracks(qeSeq, cjob.work[r].end, fps, cjob.group.audio, cjob.group.video);
+            cjob.summary.razorsApplied += (rz1.razored || 0) + (rz2.razored || 0);
+            var lifted = mazLiftWindow(qeSeq, cjob.work[r].start, cjob.work[r].end, cjob.group.audio, cjob.group.video);
+            cjob.summary.clipsLifted += lifted;
             if (lifted <= 0) {
-              var miss = "No clips lifted on " + trackName + " [" + work[r].start.toFixed(3) + "," + work[r].end.toFixed(3) + "] group=" + labels.join("+");
-              summary.errors.push(miss); errors.push({ trackIndex: trackIdx, trackName: trackName, start: work[r].start, end: work[r].end, error: miss });
+              var miss = "No clips lifted on " + cjob.trackName + " [" + cjob.work[r].start.toFixed(3) + "," + cjob.work[r].end.toFixed(3) + "] group=" + cjob.labels.join("+");
+              cjob.summary.errors.push(miss);
+              errors.push({ trackIndex: cjob.trackIdx, trackName: cjob.trackName, start: cjob.work[r].start, end: cjob.work[r].end, error: miss });
             } else {
-              deletedCount++; deletedSeconds += (work[r].end - work[r].start); summary.regionsCut++;
+              deletedCount++; deletedSeconds += (cjob.work[r].end - cjob.work[r].start); cjob.summary.regionsCut++;
             }
           } catch (rangeErr) {
-            var em = String(rangeErr); summary.errors.push(em);
-            errors.push({ trackIndex: trackIdx, trackName: trackName, start: work[r].start, end: work[r].end, error: em });
+            var em = String(rangeErr); cjob.summary.errors.push(em);
+            errors.push({ trackIndex: cjob.trackIdx, trackName: cjob.trackName, start: cjob.work[r].start, end: cjob.work[r].end, error: em });
           }
         }
       } catch (trackErr) {
-        summary.error = String(trackErr); summary.errors.push(String(trackErr));
-        errors.push({ trackIndex: trackIdx, trackName: trackName, error: String(trackErr) });
+        cjob.summary.error = String(trackErr); cjob.summary.errors.push(String(trackErr));
+        errors.push({ trackIndex: cjob.trackIdx, trackName: cjob.trackName, error: String(trackErr) });
       }
-      summaries.push(summary);
     }
+    try { mazSetLinkedSel(false); } catch (lsOffCutAll) {}
+    // Finally: fast safety + header restore only (no mid-loop section relink).
     outOk = deletedCount > 0;
     outMsg = deletedCount > 0
       ? ("Auto-cut complete. Lifted " + deletedCount + " region(s), ~" + deletedSeconds.toFixed(2) + "s.")
@@ -1754,45 +3255,29 @@ function runAutoCut(paramsJson) {
       silenceMode: silenceMode,
       forcedKeepSpaces: (perTrackIndependent || enabled.length > 1),
       trackSummaries: summaries,
+      clipLinkMaps: linkMaps,
       errors: errors,
       fps: fps
     };
   } catch (e) {
     outOk = false;
     outMsg = "runAutoCut failed: " + String(e);
-    outData = { errors: [{ error: String(e) }] };
+    outData = { errors: [{ error: String(e) }], clipLinkMaps: linkMaps };
   } finally {
-    // Match autocut_ref: restore track lock/sync/target headers only.
-    // Do NOT run per-segment setSelected/linkSelection (causes timeline thrashing).
-    try { mazEmitProgress(95, "Restoring track locks & sync locks..."); } catch (pe1) {}
+    // Fast safety relink only, then restore mute/solo/lock/sync/target/linkedSelection.
+    try { mazEmitProgress(95, "Restoring clip links & timeline state..."); } catch (pe1) {}
     try {
-      if (seq) {
-        // Refresh QE sequence handle so syncLock writes hit live timeline tracks
-        try {
-          if (typeof app.enableQE === "function") app.enableQE();
-          if (typeof qe !== "undefined" && qe && qe.project && typeof qe.project.getActiveSequence === "function") {
-            var qeFresh = qe.project.getActiveSequence();
-            if (qeFresh) qeSeq = qeFresh;
-          }
-        } catch (qeRef) {}
-        mazRestoreHeaders(seq, qeSeq, snap);
-        restoreMeta.locks = true;
-        restoreMeta.syncLocks = true;
-        if (snap && snap.linkedSelection && snap.linkedSelection.known) restoreMeta.linkedSelection = true;
-      }
+      mazPostEditRestoreState(seq, qeSeq, snap, linkMaps, restoreMeta, false);
+      restoreMeta.prelinkMode = true;
     } catch (restoreErr) {}
     try {
-      // Single lightweight selection clear — no per-segment UI loop
-      if (seq) mazClearAllClipSelection(seq);
-    } catch (clearErr) {}
-    restoreMeta.relinkedSegments = 0;
-    try {
       if (!outData) outData = {};
+      if (!outData.clipLinkMaps) outData.clipLinkMaps = linkMaps;
       outData.postCutRestore = restoreMeta;
       outData.postCutRestoreMessage =
-        "Post-cut state restored: locks=" + (restoreMeta.locks ? "restored" : "skipped") +
-        ", syncLocks=" + (restoreMeta.syncLocks ? "restored" : "skipped") +
-        ", relinkedSegments=0";
+        "Post-cut state restored: locks/mute/solo/targets/sync/linkedSelection=" +
+        (restoreMeta.locks ? "restored" : "skipped") +
+        ", safetyRelinked=" + (restoreMeta.relinkedSegments || 0);
       if (outMsg) outMsg = outMsg + " " + outData.postCutRestoreMessage;
     } catch (metaErr) {}
     try {
