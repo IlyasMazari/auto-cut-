@@ -1,9 +1,7 @@
 "use strict";
 const fs = require("fs");
 const path = require("path");
-const hostPath = process.argv[2] || path.join(
-  "C:", "Users", "yasmz", "OneDrive", "Desktop", "مزاري اوتوكات", "host", "index.jsx"
-);
+const hostPath = process.argv[2] || path.join(__dirname, "..", "host", "index.jsx");
 const t = fs.readFileSync(hostPath, "utf8");
 const bad = [];
 if (/\bconst\b/.test(t)) bad.push("const");
